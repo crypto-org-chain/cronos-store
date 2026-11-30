@@ -563,6 +563,12 @@ func (rs *Store) LoadVersionAndUpgrade(version int64, upgrades *types.StoreUpgra
 			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name})
 		}
 		for _, rename := range upgrades.Renamed {
+			// Like the SDK, a rename from a missing store yields an empty new store, so it becomes an add.
+			if db.TreeByName(rename.OldKey) == nil {
+				rs.logger.Info("add empty memiavl tree for a rename from a tree the node doesn't have", "old", rename.OldKey, "new", rename.NewKey)
+				treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey})
+				continue
+			}
 			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey, RenameFrom: rename.OldKey})
 		}
 	}

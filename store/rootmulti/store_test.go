@@ -183,6 +183,15 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 			dataStore:   oldStoreName,
 			loadedStore: newStoreName,
 		},
+		{
+			name:          "rename missing tree",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{{
+				OldKey: oldStoreName,
+				NewKey: newStoreName,
+			}}},
+		},
 	}
 
 	for _, tc := range tests {
@@ -262,7 +271,7 @@ func TestLoadLatestVersionAndUpgradeRejectsUnexpectedMemiAVLTree(t *testing.T) {
 	}
 }
 
-func TestDeletingMemiAVLTreeAlignsAppHashAcrossNodes(t *testing.T) {
+func TestMemiAVLTreeUpgradeAlignsAppHashAcrossNodes(t *testing.T) {
 	testCases := []struct {
 		name          string
 		nodeStores    [2][]string
@@ -282,6 +291,15 @@ func TestDeletingMemiAVLTreeAlignsAppHashAcrossNodes(t *testing.T) {
 			mountedStores: []string{addedStoreName, testStoreName},
 			upgrades:      &types.StoreUpgrades{Deleted: []string{addedStoreName}, Added: []string{addedStoreName}},
 			dataStore:     addedStoreName,
+		},
+		{
+			name:          "rename empty tree missing on one node",
+			nodeStores:    [2][]string{{oldStoreName, testStoreName}, {testStoreName}},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{{
+				OldKey: oldStoreName,
+				NewKey: newStoreName,
+			}}},
 		},
 	}
 
@@ -327,7 +345,7 @@ func TestDeletingMemiAVLTreeAlignsAppHashAcrossNodes(t *testing.T) {
 				after[i] = store.Commit()
 				require.NoError(t, store.Close())
 
-				// The restart replays the upgrade from the WAL, so each node's log must hold only the deletes it applied.
+				// The restart replays the upgrade from the WAL, so each node's log must hold only the upgrades it applied.
 				store, keys = openStore(dir)
 				require.NoError(t, store.LoadLatestVersion())
 				requireEmptied(store, keys)

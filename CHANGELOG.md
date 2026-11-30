@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- #TBD fix(store): treat a memiavl rename from a missing tree as an add
 - [#159](https://github.com/crypto-org-chain/cronos-store/pull/159) fix(store): skip missing and repeated memiavl tree deletes
 - [#158](https://github.com/crypto-org-chain/cronos-store/pull/158) fix(memiavlstore): return an error instead of panicking when a query proof can't be built
 - [#154](https://github.com/crypto-org-chain/cronos-store/pull/154) feat: upgrade to cosmos-sdk v0.55 (fork release/v0.55.x)
