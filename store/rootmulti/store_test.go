@@ -204,15 +204,16 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 			loadedStore: newStoreName,
 		},
 		{
-			name:          "rename the same tree twice",
-			initialStores: []string{oldStoreName, testStoreName},
+			name:          "rename an added tree twice",
+			initialStores: []string{testStoreName},
 			mountedStores: []string{addedStoreName, newStoreName, testStoreName},
-			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
-				{OldKey: oldStoreName, NewKey: newStoreName},
-				{OldKey: oldStoreName, NewKey: addedStoreName},
-			}},
-			dataStore:   oldStoreName,
-			loadedStore: newStoreName,
+			upgrades: &types.StoreUpgrades{
+				Added: []string{oldStoreName},
+				Renamed: []types.StoreRename{
+					{OldKey: oldStoreName, NewKey: newStoreName},
+					{OldKey: oldStoreName, NewKey: addedStoreName},
+				},
+			},
 		},
 		{
 			name:          "rename onto existing tree, then rename both",
@@ -238,15 +239,6 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 			initialStores: []string{testStoreName},
 			mountedStores: []string{newStoreName, testStoreName},
 			upgrades:      &types.StoreUpgrades{Renamed: []types.StoreRename{{OldKey: newStoreName, NewKey: newStoreName}}},
-		},
-		{
-			name:          "delete then rename the deleted tree",
-			initialStores: []string{oldStoreName, testStoreName},
-			mountedStores: []string{newStoreName, testStoreName},
-			upgrades: &types.StoreUpgrades{
-				Deleted: []string{oldStoreName},
-				Renamed: []types.StoreRename{{OldKey: oldStoreName, NewKey: newStoreName}},
-			},
 		},
 		{
 			name:          "rename missing tree",
@@ -324,6 +316,26 @@ func TestLoadLatestVersionAndUpgradeRejectsMemiAVLTreeMismatch(t *testing.T) {
 				NewKey: newStoreName,
 			}}},
 			err: unexpectedOrphan,
+		},
+		{
+			name:          "rename the same tree twice",
+			initialStores: []string{oldStoreName, testStoreName},
+			mountedStores: []string{addedStoreName, newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: newStoreName},
+				{OldKey: oldStoreName, NewKey: addedStoreName},
+			}},
+			err: "unknown tree name old",
+		},
+		{
+			name:          "delete then rename the deleted tree",
+			initialStores: []string{oldStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{
+				Deleted: []string{oldStoreName},
+				Renamed: []types.StoreRename{{OldKey: oldStoreName, NewKey: newStoreName}},
+			},
+			err: "unknown tree name old",
 		},
 		{
 			name:          "rename missing tree, keep leftover",
