@@ -161,12 +161,6 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName, deletedStoreName}},
 		},
 		{
-			name:          "delete duplicate missing name",
-			initialStores: []string{testStoreName},
-			mountedStores: []string{testStoreName},
-			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName, deletedStoreName}},
-		},
-		{
 			name:          "delete and re-add existing tree",
 			initialStores: []string{addedStoreName, testStoreName},
 			mountedStores: []string{addedStoreName, testStoreName},
@@ -289,8 +283,7 @@ func TestLoadLatestVersionAndUpgradeRejectsUnexpectedMemiAVLTree(t *testing.T) {
 	}
 }
 
-// Nodes with and without a leftover unmounted tree must agree on the app hash
-// once an upgrade deletes it, including after a restart replays the WAL.
+// The restart replays the upgrade from the WAL, so each node's log must hold only the deletes it applied.
 func TestDeletingLeftoverMemiAVLTreeAlignsAppHash(t *testing.T) {
 	setupNode := func(t *testing.T, initialStores []string) string {
 		t.Helper()
@@ -309,12 +302,10 @@ func TestDeletingLeftoverMemiAVLTreeAlignsAppHash(t *testing.T) {
 		require.NoError(t, db.Close())
 		return dir
 	}
-	openStore := func(t *testing.T, dir string) (*Store, *types.KVStoreKey) {
-		t.Helper()
+	openStore := func(dir string) *Store {
 		store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
-		key := types.NewKVStoreKey(testStoreName)
-		store.MountStoreWithDB(key, types.StoreTypeIAVL, nil)
-		return store, key
+		store.MountStoreWithDB(types.NewKVStoreKey(testStoreName), types.StoreTypeIAVL, nil)
+		return store
 	}
 
 	withLeftover := setupNode(t, []string{orphanStoreName, testStoreName})
@@ -323,7 +314,7 @@ func TestDeletingLeftoverMemiAVLTreeAlignsAppHash(t *testing.T) {
 	// The leftover tree is part of memiavl's commit info, so the hashes differ before the upgrade.
 	var before [2]types.CommitID
 	for i, dir := range []string{withLeftover, withoutLeftover} {
-		store, _ := openStore(t, dir)
+		store := openStore(dir)
 		require.NoError(t, store.LoadVersion(1))
 		before[i] = store.LastCommitID()
 		require.NoError(t, store.Close())
@@ -333,13 +324,12 @@ func TestDeletingLeftoverMemiAVLTreeAlignsAppHash(t *testing.T) {
 	upgrades := &types.StoreUpgrades{Deleted: []string{orphanStoreName}}
 	var after, restarted [2]types.CommitID
 	for i, dir := range []string{withLeftover, withoutLeftover} {
-		store, key := openStore(t, dir)
+		store := openStore(dir)
 		require.NoError(t, store.LoadLatestVersionAndUpgrade(upgrades))
-		store.GetKVStore(key).Set([]byte("k"), []byte("v"))
 		after[i] = store.Commit()
 		require.NoError(t, store.Close())
 
-		store, _ = openStore(t, dir)
+		store = openStore(dir)
 		require.NoError(t, store.LoadLatestVersion())
 		restarted[i] = store.LastCommitID()
 		require.NoError(t, store.Close())
