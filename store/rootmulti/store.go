@@ -545,12 +545,17 @@ func (rs *Store) LoadVersionAndUpgrade(version int64, upgrades *types.StoreUpgra
 
 	var treeUpgrades []*memiavl.TreeNameUpgrade
 	if upgrades != nil {
+		deleted := make(map[string]struct{}, len(upgrades.Deleted))
 		for _, name := range upgrades.Deleted {
-			// Skip trees this node never had, as the SDK skips unmounted stores; nodes with and
-			// without the tree end with the same tree set, so their app hashes still agree.
-			if db.TreeByName(name) == nil {
+			if _, ok := deleted[name]; ok {
 				continue
 			}
+			// A tree only some nodes hold (e.g. absent after state sync from IAVL) must not fail the load on the rest.
+			if db.TreeByName(name) == nil {
+				rs.logger.Info("skip deleting memiavl tree the node doesn't have", "name", name)
+				continue
+			}
+			deleted[name] = struct{}{}
 			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name, Delete: true})
 		}
 		for _, name := range upgrades.Added {
