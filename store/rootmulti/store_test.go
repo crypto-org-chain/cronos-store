@@ -204,6 +204,42 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 			loadedStore: newStoreName,
 		},
 		{
+			name:          "rename the same tree twice",
+			initialStores: []string{oldStoreName, testStoreName},
+			mountedStores: []string{addedStoreName, newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: newStoreName},
+				{OldKey: oldStoreName, NewKey: addedStoreName},
+			}},
+			dataStore:   oldStoreName,
+			loadedStore: newStoreName,
+		},
+		{
+			name:          "rename onto existing tree, then rename both",
+			initialStores: []string{oldStoreName, orphanStoreName, testStoreName},
+			mountedStores: []string{addedStoreName, newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: orphanStoreName},
+				{OldKey: orphanStoreName, NewKey: newStoreName},
+				{OldKey: orphanStoreName, NewKey: addedStoreName},
+			}},
+		},
+		{
+			name:          "chained renames from missing tree",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: addedStoreName},
+				{OldKey: addedStoreName, NewKey: newStoreName},
+			}},
+		},
+		{
+			name:          "rename missing tree to itself",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades:      &types.StoreUpgrades{Renamed: []types.StoreRename{{OldKey: newStoreName, NewKey: newStoreName}}},
+		},
+		{
 			name:          "rename missing tree",
 			initialStores: []string{testStoreName},
 			mountedStores: []string{newStoreName, testStoreName},

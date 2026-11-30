@@ -586,38 +586,38 @@ func (rs *Store) LoadVersionAndUpgrade(version int64, upgrades *types.StoreUpgra
 	return nil
 }
 
-// memiavlTreeUpgrades tolerates deletes and renames of trees the node doesn't have, since only some nodes may hold leftover trees.
-// Each entry is checked against the trees left by the earlier ones, because memiavl applies the batch in order.
+// memiavlTreeUpgrades skips deletes and turns renames into adds for trees the node doesn't have, since only some nodes hold leftover trees.
 func (rs *Store) memiavlTreeUpgrades(db *memiavl.DB, upgrades *types.StoreUpgrades) []*memiavl.TreeNameUpgrade {
-	trees := make(map[string]struct{}, len(db.Trees()))
+	// Count trees per name as the batch goes: memiavl applies entries in order and allows duplicate names until the end.
+	trees := make(map[string]int, len(db.Trees()))
 	for _, tree := range db.Trees() {
-		trees[tree.Name] = struct{}{}
+		trees[tree.Name]++
 	}
 
 	var treeUpgrades []*memiavl.TreeNameUpgrade
 	for _, name := range upgrades.Deleted {
 		// This also collapses repeated deletes, which ApplyUpgrades rejects.
-		if _, ok := trees[name]; !ok {
+		if trees[name] == 0 {
 			rs.logger.Info("skip deleting memiavl tree the node doesn't have", "name", name)
 			continue
 		}
-		delete(trees, name)
+		trees[name]--
 		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name, Delete: true})
 	}
 	for _, name := range upgrades.Added {
-		trees[name] = struct{}{}
+		trees[name]++
 		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name})
 	}
 	for _, rename := range upgrades.Renamed {
-		if _, ok := trees[rename.OldKey]; !ok {
-			// Like the SDK, a rename from a missing store yields an empty new store; warn since nodes holding the old tree move its data.
+		if trees[rename.OldKey] == 0 {
+			// Warn because nodes that hold the old tree move its data, so their app hash can differ.
 			rs.logger.Warn("add empty memiavl tree for a rename from a tree the node doesn't have", "old", rename.OldKey, "new", rename.NewKey)
-			trees[rename.NewKey] = struct{}{}
+			trees[rename.NewKey]++
 			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey})
 			continue
 		}
-		delete(trees, rename.OldKey)
-		trees[rename.NewKey] = struct{}{}
+		trees[rename.OldKey]--
+		trees[rename.NewKey]++
 		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey, RenameFrom: rename.OldKey})
 	}
 	return treeUpgrades
