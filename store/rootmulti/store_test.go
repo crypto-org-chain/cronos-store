@@ -184,6 +184,26 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 			loadedStore: newStoreName,
 		},
 		{
+			name:          "add then rename the added tree",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{
+				Added:   []string{oldStoreName},
+				Renamed: []types.StoreRename{{OldKey: oldStoreName, NewKey: newStoreName}},
+			},
+		},
+		{
+			name:          "chained renames",
+			initialStores: []string{oldStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: addedStoreName},
+				{OldKey: addedStoreName, NewKey: newStoreName},
+			}},
+			dataStore:   oldStoreName,
+			loadedStore: newStoreName,
+		},
+		{
 			name:          "rename missing tree",
 			initialStores: []string{testStoreName},
 			mountedStores: []string{newStoreName, testStoreName},
@@ -219,30 +239,36 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 	}
 }
 
-func TestLoadLatestVersionAndUpgradeRejectsUnexpectedMemiAVLTree(t *testing.T) {
+func TestLoadLatestVersionAndUpgradeRejectsMemiAVLTreeMismatch(t *testing.T) {
+	const unexpectedOrphan = "memiavl tree membership mismatch: missing=[] unexpected=[orphan]"
+
 	tests := []struct {
 		name          string
 		initialStores []string
 		mountedStores []string
 		upgrades      *types.StoreUpgrades
+		err           string
 	}{
 		{
 			name:          "add",
 			initialStores: []string{orphanStoreName, testStoreName},
 			mountedStores: []string{addedStoreName, testStoreName},
 			upgrades:      &types.StoreUpgrades{Added: []string{addedStoreName}},
+			err:           unexpectedOrphan,
 		},
 		{
 			name:          "delete",
 			initialStores: []string{deletedStoreName, orphanStoreName, testStoreName},
 			mountedStores: []string{testStoreName},
 			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName}},
+			err:           unexpectedOrphan,
 		},
 		{
 			name:          "delete missing tree, keep leftover",
 			initialStores: []string{orphanStoreName, testStoreName},
 			mountedStores: []string{testStoreName},
 			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName}},
+			err:           unexpectedOrphan,
 		},
 		{
 			name:          "rename",
@@ -252,6 +278,27 @@ func TestLoadLatestVersionAndUpgradeRejectsUnexpectedMemiAVLTree(t *testing.T) {
 				OldKey: oldStoreName,
 				NewKey: newStoreName,
 			}}},
+			err: unexpectedOrphan,
+		},
+		{
+			name:          "rename missing tree, keep leftover",
+			initialStores: []string{orphanStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{{
+				OldKey: oldStoreName,
+				NewKey: newStoreName,
+			}}},
+			err: unexpectedOrphan,
+		},
+		{
+			name:          "rename missing tree onto existing tree",
+			initialStores: []string{newStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{{
+				OldKey: oldStoreName,
+				NewKey: newStoreName,
+			}}},
+			err: "memiavl tree name conflicts: new",
 		},
 	}
 
@@ -264,9 +311,7 @@ func TestLoadLatestVersionAndUpgradeRejectsUnexpectedMemiAVLTree(t *testing.T) {
 				store.MountStoreWithDB(types.NewKVStoreKey(name), types.StoreTypeIAVL, nil)
 			}
 
-			err := store.LoadLatestVersionAndUpgrade(tc.upgrades)
-			require.ErrorContains(t, err, "memiavl tree membership mismatch")
-			require.ErrorContains(t, err, "unexpected=[orphan]")
+			require.ErrorContains(t, store.LoadLatestVersionAndUpgrade(tc.upgrades), tc.err)
 		})
 	}
 }

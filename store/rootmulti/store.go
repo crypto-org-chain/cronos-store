@@ -545,32 +545,7 @@ func (rs *Store) LoadVersionAndUpgrade(version int64, upgrades *types.StoreUpgra
 
 	var treeUpgrades []*memiavl.TreeNameUpgrade
 	if upgrades != nil {
-		deleted := make(map[string]struct{}, len(upgrades.Deleted))
-		for _, name := range upgrades.Deleted {
-			// ApplyUpgrades rejects a repeated delete, so collapse repeats.
-			if _, ok := deleted[name]; ok {
-				continue
-			}
-			deleted[name] = struct{}{}
-			// A leftover tree only some nodes hold must not fail the load on the rest.
-			if db.TreeByName(name) == nil {
-				rs.logger.Info("skip deleting memiavl tree the node doesn't have", "name", name)
-				continue
-			}
-			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name, Delete: true})
-		}
-		for _, name := range upgrades.Added {
-			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name})
-		}
-		for _, rename := range upgrades.Renamed {
-			// Like the SDK, a rename from a missing store yields an empty new store, so it becomes an add.
-			if db.TreeByName(rename.OldKey) == nil {
-				rs.logger.Info("add empty memiavl tree for a rename from a tree the node doesn't have", "old", rename.OldKey, "new", rename.NewKey)
-				treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey})
-				continue
-			}
-			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey, RenameFrom: rename.OldKey})
-		}
+		treeUpgrades = rs.memiavlTreeUpgrades(db, upgrades)
 	}
 
 	if len(treeUpgrades) > 0 {
@@ -609,6 +584,43 @@ func (rs *Store) LoadVersionAndUpgrade(version int64, upgrades *types.StoreUpgra
 	}
 
 	return nil
+}
+
+// memiavlTreeUpgrades tolerates deletes and renames of trees the node doesn't have, since only some nodes may hold leftover trees.
+// Each entry is checked against the trees left by the earlier ones, because memiavl applies the batch in order.
+func (rs *Store) memiavlTreeUpgrades(db *memiavl.DB, upgrades *types.StoreUpgrades) []*memiavl.TreeNameUpgrade {
+	trees := make(map[string]struct{}, len(db.Trees()))
+	for _, tree := range db.Trees() {
+		trees[tree.Name] = struct{}{}
+	}
+
+	var treeUpgrades []*memiavl.TreeNameUpgrade
+	for _, name := range upgrades.Deleted {
+		// This also collapses repeated deletes, which ApplyUpgrades rejects.
+		if _, ok := trees[name]; !ok {
+			rs.logger.Info("skip deleting memiavl tree the node doesn't have", "name", name)
+			continue
+		}
+		delete(trees, name)
+		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name, Delete: true})
+	}
+	for _, name := range upgrades.Added {
+		trees[name] = struct{}{}
+		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name})
+	}
+	for _, rename := range upgrades.Renamed {
+		if _, ok := trees[rename.OldKey]; !ok {
+			// Like the SDK, a rename from a missing store yields an empty new store; warn since nodes holding the old tree move its data.
+			rs.logger.Warn("add empty memiavl tree for a rename from a tree the node doesn't have", "old", rename.OldKey, "new", rename.NewKey)
+			trees[rename.NewKey] = struct{}{}
+			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey})
+			continue
+		}
+		delete(trees, rename.OldKey)
+		trees[rename.NewKey] = struct{}{}
+		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey, RenameFrom: rename.OldKey})
+	}
+	return treeUpgrades
 }
 
 func validateMemiAVLTreeMembership(db *memiavl.DB, expectedNames []string) error {
