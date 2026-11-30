@@ -546,6 +546,11 @@ func (rs *Store) LoadVersionAndUpgrade(version int64, upgrades *types.StoreUpgra
 	var treeUpgrades []*memiavl.TreeNameUpgrade
 	if upgrades != nil {
 		for _, name := range upgrades.Deleted {
+			// Skip trees this node never had, as the SDK skips unmounted stores; nodes with and
+			// without the tree end with the same tree set, so their app hashes still agree.
+			if db.TreeByName(name) == nil {
+				continue
+			}
 			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name, Delete: true})
 		}
 		for _, name := range upgrades.Added {
