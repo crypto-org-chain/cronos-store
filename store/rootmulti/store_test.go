@@ -240,6 +240,15 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 			upgrades:      &types.StoreUpgrades{Renamed: []types.StoreRename{{OldKey: newStoreName, NewKey: newStoreName}}},
 		},
 		{
+			name:          "delete then rename the deleted tree",
+			initialStores: []string{oldStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{
+				Deleted: []string{oldStoreName},
+				Renamed: []types.StoreRename{{OldKey: oldStoreName, NewKey: newStoreName}},
+			},
+		},
+		{
 			name:          "rename missing tree",
 			initialStores: []string{testStoreName},
 			mountedStores: []string{newStoreName, testStoreName},

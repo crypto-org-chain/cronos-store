@@ -587,37 +587,38 @@ func (rs *Store) LoadVersionAndUpgrade(version int64, upgrades *types.StoreUpgra
 }
 
 // memiavlTreeUpgrades skips deletes and turns renames into adds for trees the node doesn't have, since only some nodes hold leftover trees.
+// A rename onto an existing tree still fails with a name conflict, unlike the SDK, since that tree's data may differ across nodes.
 func (rs *Store) memiavlTreeUpgrades(db *memiavl.DB, upgrades *types.StoreUpgrades) []*memiavl.TreeNameUpgrade {
 	// Count trees per name as the batch goes: memiavl applies entries in order and allows duplicate names until the end.
-	trees := make(map[string]int, len(db.Trees()))
+	treeCounts := make(map[string]int, len(db.Trees()))
 	for _, tree := range db.Trees() {
-		trees[tree.Name]++
+		treeCounts[tree.Name]++
 	}
 
 	var treeUpgrades []*memiavl.TreeNameUpgrade
 	for _, name := range upgrades.Deleted {
 		// This also collapses repeated deletes, which ApplyUpgrades rejects.
-		if trees[name] == 0 {
+		if treeCounts[name] == 0 {
 			rs.logger.Info("skip deleting memiavl tree the node doesn't have", "name", name)
 			continue
 		}
-		trees[name]--
+		treeCounts[name]--
 		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name, Delete: true})
 	}
 	for _, name := range upgrades.Added {
-		trees[name]++
+		treeCounts[name]++
 		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name})
 	}
 	for _, rename := range upgrades.Renamed {
-		if trees[rename.OldKey] == 0 {
+		if treeCounts[rename.OldKey] == 0 {
 			// Warn because nodes that hold the old tree move its data, so their app hash can differ.
 			rs.logger.Warn("add empty memiavl tree for a rename from a tree the node doesn't have", "old", rename.OldKey, "new", rename.NewKey)
-			trees[rename.NewKey]++
+			treeCounts[rename.NewKey]++
 			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey})
 			continue
 		}
-		trees[rename.OldKey]--
-		trees[rename.NewKey]++
+		treeCounts[rename.OldKey]--
+		treeCounts[rename.NewKey]++
 		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey, RenameFrom: rename.OldKey})
 	}
 	return treeUpgrades
