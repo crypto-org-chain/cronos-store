@@ -2,6 +2,7 @@ package memiavlstore
 
 import (
 	stderrors "errors"
+	"fmt"
 	"io"
 
 	cmtprotocrypto "github.com/cometbft/cometbft/proto/tendermint/crypto"
@@ -187,6 +188,16 @@ func (st *Store) WorkingHash() []byte {
 	return st.tree.RootHash()
 }
 
+// codedError reports cause under code's ABCI code: cosmossdk.io/errors finds the code through Cause, errors.Is matches both.
+type codedError struct {
+	code  *errors.Error
+	cause error
+}
+
+func (e *codedError) Error() string   { return fmt.Sprintf("%s: %s", e.cause, e.code) }
+func (e *codedError) Cause() error    { return e.code }
+func (e *codedError) Unwrap() []error { return []error{e.code, e.cause} }
+
 func getProofFromTree(tree *memiavl.Tree, key []byte, exists bool) (*cmtprotocrypto.ProofOps, error) {
 	var (
 		commitmentProof *ics23.CommitmentProof
@@ -198,11 +209,11 @@ func getProofFromTree(tree *memiavl.Tree, key []byte, exists bool) (*cmtprotocry
 		commitmentProof, err = tree.GetNonMembershipProof(key)
 	}
 	if stderrors.Is(err, memiavl.ErrEmptyTreeNonMembership) {
-		return nil, errors.Wrap(sdkerrors.ErrInvalidRequest, err.Error())
+		return nil, &codedError{code: sdkerrors.ErrInvalidRequest, cause: err}
 	}
 	// Only a tree changing between Get and the proof, or a corrupt tree, gets here.
 	if err != nil {
-		return nil, errors.Wrapf(sdkerrors.ErrLogic, "failed to build proof: %s", err)
+		return nil, &codedError{code: sdkerrors.ErrLogic, cause: fmt.Errorf("failed to build proof: %w", err)}
 	}
 
 	op := types.NewIavlCommitmentOp(key, commitmentProof)

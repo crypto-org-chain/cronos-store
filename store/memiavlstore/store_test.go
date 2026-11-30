@@ -8,6 +8,7 @@ import (
 	"github.com/crypto-org-chain/cronos-store/memiavl"
 	"github.com/stretchr/testify/require"
 
+	errorsmod "cosmossdk.io/errors"
 	log "cosmossdk.io/log/v2"
 
 	"github.com/cosmos/cosmos-sdk/store/v2/types"
@@ -34,13 +35,17 @@ func TestQueryProve(t *testing.T) {
 	}
 
 	testCases := []struct {
-		name   string
-		empty  bool
-		key    []byte
-		prove  func(*testing.T, *Store, []byte) (*cmtprotocrypto.ProofOps, error)
-		expErr error
+		name     string
+		empty    bool
+		key      []byte
+		prove    func(*testing.T, *Store, []byte) (*cmtprotocrypto.ProofOps, error)
+		expErr   *errorsmod.Error
+		expCause error
 	}{
-		{name: "absent key, empty tree", empty: true, key: absent, prove: query, expErr: sdkerrors.ErrInvalidRequest},
+		{
+			name: "absent key, empty tree", empty: true, key: absent, prove: query,
+			expErr: sdkerrors.ErrInvalidRequest, expCause: memiavl.ErrEmptyTreeNonMembership,
+		},
 		{name: "absent key", key: absent, prove: query},
 		{name: "present key", key: present, prove: query},
 		{name: "membership of an absent key", key: absent, prove: proveAs(true), expErr: sdkerrors.ErrLogic},
@@ -63,6 +68,13 @@ func TestQueryProve(t *testing.T) {
 			ops, err := tc.prove(t, New(tree, log.NewNopLogger()), tc.key)
 			if tc.expErr != nil {
 				require.ErrorIs(t, err, tc.expErr)
+				if tc.expCause != nil {
+					require.ErrorIs(t, err, tc.expCause)
+				}
+				// A plain wrap of the cause would report the internal code and a redacted log.
+				_, code, abciLog := errorsmod.ABCIInfo(err, false)
+				require.Equal(t, tc.expErr.ABCICode(), code)
+				require.Equal(t, err.Error(), abciLog)
 				require.Nil(t, ops)
 				return
 			}
