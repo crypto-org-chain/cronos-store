@@ -545,7 +545,9 @@ func (rs *Store) LoadVersionAndUpgrade(version int64, upgrades *types.StoreUpgra
 
 	var treeUpgrades []*memiavl.TreeNameUpgrade
 	if upgrades != nil {
-		treeUpgrades = rs.memiavlTreeUpgrades(db, upgrades)
+		if treeUpgrades, err = rs.memiavlTreeUpgrades(db, upgrades); err != nil {
+			return err
+		}
 	}
 
 	if len(treeUpgrades) > 0 {
@@ -587,10 +589,13 @@ func (rs *Store) LoadVersionAndUpgrade(version int64, upgrades *types.StoreUpgra
 }
 
 // memiavlTreeUpgrades skips deletes of trees the node doesn't have and turns renames into adds when the old tree is absent both at load and at that point in the batch, as the SDK does.
-func (rs *Store) memiavlTreeUpgrades(db *memiavl.DB, upgrades *types.StoreUpgrades) []*memiavl.TreeNameUpgrade {
+func (rs *Store) memiavlTreeUpgrades(db *memiavl.DB, upgrades *types.StoreUpgrades) ([]*memiavl.TreeNameUpgrade, error) {
+	trees := db.Trees()
+	loaded := make(map[string]struct{}, len(trees))
 	// Count trees per name as the batch goes: memiavl applies entries in order and allows duplicate names until the end.
-	treeCounts := make(map[string]int, len(db.Trees()))
-	for _, tree := range db.Trees() {
+	treeCounts := make(map[string]int, len(trees))
+	for _, tree := range trees {
+		loaded[tree.Name] = struct{}{}
 		treeCounts[tree.Name]++
 	}
 
@@ -609,8 +614,11 @@ func (rs *Store) memiavlTreeUpgrades(db *memiavl.DB, upgrades *types.StoreUpgrad
 		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name})
 	}
 	for _, rename := range upgrades.Renamed {
-		// A tree the node had at load still fails in ApplyUpgrades once an earlier entry consumed it, since the SDK would copy its committed data.
-		if treeCounts[rename.OldKey] == 0 && db.TreeByName(rename.OldKey) == nil {
+		if treeCounts[rename.OldKey] == 0 {
+			if _, ok := loaded[rename.OldKey]; ok {
+				// The SDK would copy the old tree's committed data, which an empty tree would silently diverge from.
+				return nil, fmt.Errorf("rename from memiavl tree %s that an earlier upgrade entry already deleted or renamed", rename.OldKey)
+			}
 			// Warn because nodes that hold the old tree move its data, so their app hash can differ.
 			rs.logger.Warn("add empty memiavl tree for a rename from a tree the node doesn't have", "old", rename.OldKey, "new", rename.NewKey)
 			treeCounts[rename.NewKey]++
@@ -621,7 +629,7 @@ func (rs *Store) memiavlTreeUpgrades(db *memiavl.DB, upgrades *types.StoreUpgrad
 		treeCounts[rename.NewKey]++
 		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey, RenameFrom: rename.OldKey})
 	}
-	return treeUpgrades
+	return treeUpgrades, nil
 }
 
 func validateMemiAVLTreeMembership(db *memiavl.DB, expectedNames []string) error {

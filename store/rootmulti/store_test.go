@@ -278,6 +278,7 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 
 func TestLoadLatestVersionAndUpgradeRejectsMemiAVLTreeMismatch(t *testing.T) {
 	const unexpectedOrphan = "memiavl tree membership mismatch: missing=[] unexpected=[orphan]"
+	const consumedOld = "rename from memiavl tree old that an earlier upgrade entry already deleted or renamed"
 
 	tests := []struct {
 		name          string
@@ -325,7 +326,7 @@ func TestLoadLatestVersionAndUpgradeRejectsMemiAVLTreeMismatch(t *testing.T) {
 				{OldKey: oldStoreName, NewKey: newStoreName},
 				{OldKey: oldStoreName, NewKey: addedStoreName},
 			}},
-			err: "unknown tree name old",
+			err: consumedOld,
 		},
 		{
 			name:          "delete then rename the deleted tree",
@@ -335,7 +336,7 @@ func TestLoadLatestVersionAndUpgradeRejectsMemiAVLTreeMismatch(t *testing.T) {
 				Deleted: []string{oldStoreName},
 				Renamed: []types.StoreRename{{OldKey: oldStoreName, NewKey: newStoreName}},
 			},
-			err: "unknown tree name old",
+			err: consumedOld,
 		},
 		{
 			name:          "rename missing tree, keep leftover",
