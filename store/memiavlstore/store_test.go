@@ -41,15 +41,25 @@ func TestQueryProve(t *testing.T) {
 		prove    func(*testing.T, *Store, []byte) (*cmtprotocrypto.ProofOps, error)
 		expErr   *errorsmod.Error
 		expCause error
+		expLog   string
 	}{
 		{
 			name: "absent key, empty tree", empty: true, key: absent, prove: query,
 			expErr: sdkerrors.ErrInvalidRequest, expCause: memiavl.ErrEmptyTreeNonMembership,
+			expLog: "cannot create non-existence proof for an empty tree: invalid request",
 		},
 		{name: "absent key", key: absent, prove: query},
 		{name: "present key", key: present, prove: query},
-		{name: "membership of an absent key", key: absent, prove: proveAs(true), expErr: sdkerrors.ErrLogic},
-		{name: "non-membership of a present key", key: present, prove: proveAs(false), expErr: sdkerrors.ErrLogic},
+		{
+			name: "membership of an absent key", key: absent, prove: proveAs(true),
+			expErr: sdkerrors.ErrLogic,
+			expLog: "failed to build proof: key does not exist: internal logic error",
+		},
+		{
+			name: "non-membership of a present key", key: present, prove: proveAs(false),
+			expErr: sdkerrors.ErrLogic,
+			expLog: "failed to build proof: cannot create NonExistanceProof when Key in State: internal logic error",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -67,15 +77,19 @@ func TestQueryProve(t *testing.T) {
 
 			ops, err := tc.prove(t, New(tree, log.NewNopLogger()), tc.key)
 			if tc.expErr != nil {
-				require.ErrorIs(t, err, tc.expErr)
-				if tc.expCause != nil {
-					require.ErrorIs(t, err, tc.expCause)
-				}
-				// A plain wrap of the cause would report the internal code and a redacted log.
-				_, code, abciLog := errorsmod.ABCIInfo(err, false)
-				require.Equal(t, tc.expErr.ABCICode(), code)
-				require.Equal(t, err.Error(), abciLog)
 				require.Nil(t, ops)
+				require.EqualError(t, err, tc.expLog)
+				// A caller wrapping the error again must not lose the code or the cause.
+				for _, err := range []error{err, errorsmod.Wrap(err, "rewrapped")} {
+					require.ErrorIs(t, err, tc.expErr)
+					if tc.expCause != nil {
+						require.ErrorIs(t, err, tc.expCause)
+					}
+					// A plain wrap of the cause would report code 1 under the undefined codespace.
+					codespace, code, _ := errorsmod.ABCIInfo(err, false)
+					require.Equal(t, tc.expErr.Codespace(), codespace)
+					require.Equal(t, tc.expErr.ABCICode(), code)
+				}
 				return
 			}
 			require.NoError(t, err)

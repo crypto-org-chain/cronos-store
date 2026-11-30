@@ -188,14 +188,17 @@ func (st *Store) WorkingHash() []byte {
 	return st.tree.RootHash()
 }
 
-// codedError reports cause under code's ABCI code: cosmossdk.io/errors finds the code through Cause, errors.Is matches both.
+// codedError reports cause under code's ABCI code and keeps cause matchable by errors.Is.
 type codedError struct {
 	code  *errors.Error
 	cause error
 }
 
-func (e *codedError) Error() string   { return fmt.Sprintf("%s: %s", e.cause, e.code) }
-func (e *codedError) Cause() error    { return e.code }
+func (e *codedError) Error() string { return fmt.Sprintf("%s: %s", e.cause, e.code) }
+
+// cosmossdk.io/errors reads the ABCI code through Cause.
+func (e *codedError) Cause() error { return e.code }
+
 func (e *codedError) Unwrap() []error { return []error{e.code, e.cause} }
 
 func getProofFromTree(tree *memiavl.Tree, key []byte, exists bool) (*cmtprotocrypto.ProofOps, error) {
