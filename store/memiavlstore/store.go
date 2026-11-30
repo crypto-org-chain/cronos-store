@@ -216,7 +216,8 @@ func getProofFromTree(tree *memiavl.Tree, key []byte, exists bool) (*cmtprotocry
 	}
 	// Only a tree changing between Get and the proof, or a corrupt tree, gets here.
 	if err != nil {
-		return nil, &codedError{code: sdkerrors.ErrLogic, cause: fmt.Errorf("failed to build proof: %w", err)}
+		cause := fmt.Errorf("failed to build proof for key %X at version %d: %w", key, tree.Version(), err)
+		return nil, &codedError{code: sdkerrors.ErrLogic, cause: cause}
 	}
 
 	op := types.NewIavlCommitmentOp(key, commitmentProof)

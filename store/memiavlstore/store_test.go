@@ -53,12 +53,12 @@ func TestQueryProve(t *testing.T) {
 		{
 			name: "membership of an absent key", key: absent, prove: proveAs(true),
 			expErr: sdkerrors.ErrLogic,
-			expLog: "failed to build proof: key does not exist: internal logic error",
+			expLog: "failed to build proof for key 63 at version 1: key does not exist: internal logic error",
 		},
 		{
 			name: "non-membership of a present key", key: present, prove: proveAs(false),
 			expErr: sdkerrors.ErrLogic,
-			expLog: "failed to build proof: cannot create NonExistanceProof when Key in State: internal logic error",
+			expLog: "failed to build proof for key 62 at version 1: cannot create NonExistanceProof when Key in State: internal logic error",
 		},
 	}
 
