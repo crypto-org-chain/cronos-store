@@ -16,7 +16,8 @@ import (
 )
 
 func TestQueryProve(t *testing.T) {
-	present, absent := []byte("b"), []byte("c")
+	// 0x6B and 0x6C: a hex letter each, so the expected logs pin the case.
+	present, absent := []byte("k"), []byte("l")
 
 	query := func(t *testing.T, st *Store, key []byte) (*cmtprotocrypto.ProofOps, error) {
 		t.Helper()
@@ -53,12 +54,12 @@ func TestQueryProve(t *testing.T) {
 		{
 			name: "membership of an absent key", key: absent, prove: proveAs(true),
 			expErr: sdkerrors.ErrLogic,
-			expLog: "failed to build proof for key 63 at version 1: key does not exist: internal logic error",
+			expLog: "failed to build proof for key 6C at version 1: key does not exist: internal logic error",
 		},
 		{
 			name: "non-membership of a present key", key: present, prove: proveAs(false),
 			expErr: sdkerrors.ErrLogic,
-			expLog: "failed to build proof for key 62 at version 1: cannot create NonExistanceProof when Key in State: internal logic error",
+			expLog: "failed to build proof for key 6B at version 1: cannot create NonExistanceProof when Key in State: internal logic error",
 		},
 	}
 
@@ -69,7 +70,7 @@ func TestQueryProve(t *testing.T) {
 				tree.ApplyChangeSet(memiavl.ChangeSet{Pairs: []*memiavl.KVPair{
 					{Key: []byte("a"), Value: []byte("1")},
 					{Key: present, Value: []byte("2")},
-					{Key: []byte("d"), Value: []byte("3")},
+					{Key: []byte("z"), Value: []byte("3")},
 				}})
 			}
 			_, _, err := tree.SaveVersion(true)
