@@ -43,7 +43,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ github.workspace }}/rocksdb-install
-          key: rocksdb-v10.9.1-${{ runner.os }}-${{ runner.arch }}
+          key: rocksdb-v10.9.1-portable-${{ runner.os }}-${{ runner.arch }}
       - name: build and install rocksdb
         if: steps.cache-rocksdb.outputs.cache-hit != 'true'
         run: |
@@ -53,7 +53,7 @@ jobs:
           mkdir build && cd build
           cmake .. -DCMAKE_BUILD_TYPE=Release -DROCKSDB_BUILD_SHARED=OFF \
             -DWITH_SNAPPY=ON -DWITH_LZ4=ON -DWITH_ZLIB=ON -DWITH_ZSTD=ON \
-            -DFAIL_ON_WARNINGS=OFF \
+            -DFAIL_ON_WARNINGS=OFF -DPORTABLE=ON \
             -DCMAKE_INSTALL_PREFIX=${{ github.workspace }}/rocksdb-install
           make -j$(nproc)
           make install

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,22 +37,33 @@ func TestLastCommitID(t *testing.T) {
 	require.Equal(t, types.CommitID{}, store.LastCommitID())
 }
 
-func TestLoadLatestVersionRejectsUnexpectedMemiAVLTree(t *testing.T) {
+// setupMemIAVL commits version 1 of a new memiavl db, writing "k"->"v" to dataStore if set.
+func setupMemIAVL(t *testing.T, initialStores []string, dataStore string) string {
+	t.Helper()
+
 	dir := t.TempDir()
 	db, err := memiavl.Load(dir, memiavl.Options{
 		CreateIfMissing:   true,
-		InitialStores:     []string{orphanStoreName, testStoreName},
+		InitialStores:     initialStores,
 		AsyncCommitBuffer: -1,
 	}, TestAppChainID)
 	require.NoError(t, err)
+	if dataStore != "" {
+		require.NoError(t, db.ApplyChangeSet(dataStore, memiavl.ChangeSet{Pairs: []*memiavl.KVPair{{Key: []byte("k"), Value: []byte("v")}}}))
+	}
 	_, err = db.Commit()
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
+	return dir
+}
+
+func TestLoadLatestVersionRejectsUnexpectedMemiAVLTree(t *testing.T) {
+	dir := setupMemIAVL(t, []string{orphanStoreName, testStoreName}, "")
 
 	store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
 	store.MountStoreWithDB(types.NewKVStoreKey(testStoreName), types.StoreTypeIAVL, nil)
 
-	err = store.LoadLatestVersion()
+	err := store.LoadLatestVersion()
 	require.ErrorContains(t, err, "memiavl tree membership mismatch")
 	require.ErrorContains(t, err, "unexpected=[orphan]")
 }
@@ -89,18 +101,36 @@ func TestLoadVersionAllowsHistoricalMemiAVLTreeMembership(t *testing.T) {
 	require.NoError(t, store.Close())
 }
 
-func TestLoadVersionAndUpgradeAllowsHistoricalMemiAVLTreeMembershipWithEmptyUpgrades(t *testing.T) {
-	dir := t.TempDir()
-	setupOldStoreAtVersion2(t, dir, []*memiavl.TreeNameUpgrade{{Name: oldStoreName, Delete: true}})
+func TestLoadVersionAndUpgradeAllowsHistoricalMemiAVLTreeMembershipWithNoOpUpgrades(t *testing.T) {
+	tests := []struct {
+		name     string
+		upgrades *types.StoreUpgrades
+	}{
+		{
+			name:     "empty",
+			upgrades: &types.StoreUpgrades{},
+		},
+		{
+			name:     "only missing deletes",
+			upgrades: &types.StoreUpgrades{Deleted: []string{deletedStoreName}},
+		},
+	}
 
-	store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
-	store.MountStoreWithDB(types.NewKVStoreKey(testStoreName), types.StoreTypeIAVL, nil)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			setupOldStoreAtVersion2(t, dir, []*memiavl.TreeNameUpgrade{{Name: oldStoreName, Delete: true}})
 
-	// A non-nil but empty StoreUpgrades must not force the exact-membership
-	// check used for latest/upgrade loads onto a historical load.
-	require.NoError(t, store.LoadVersionAndUpgrade(1, &types.StoreUpgrades{}))
-	require.NotNil(t, store.db.TreeByName(oldStoreName))
-	require.NoError(t, store.Close())
+			store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
+			store.MountStoreWithDB(types.NewKVStoreKey(testStoreName), types.StoreTypeIAVL, nil)
+
+			// Upgrades that change no tree must not force the exact-membership
+			// check used for latest/upgrade loads onto a historical load.
+			require.NoError(t, store.LoadVersionAndUpgrade(1, tc.upgrades))
+			require.NotNil(t, store.db.TreeByName(oldStoreName))
+			require.NoError(t, store.Close())
+		})
+	}
 }
 
 func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T) {
@@ -125,6 +155,24 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName}},
 		},
 		{
+			name:          "delete missing tree",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{testStoreName},
+			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName}},
+		},
+		{
+			name:          "delete existing and missing trees",
+			initialStores: []string{orphanStoreName, testStoreName},
+			mountedStores: []string{testStoreName},
+			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName, orphanStoreName}},
+		},
+		{
+			name:          "delete duplicate name",
+			initialStores: []string{deletedStoreName, testStoreName},
+			mountedStores: []string{testStoreName},
+			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName, deletedStoreName}},
+		},
+		{
 			name:          "rename",
 			initialStores: []string{oldStoreName, testStoreName},
 			mountedStores: []string{newStoreName, testStoreName},
@@ -135,23 +183,77 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 			dataStore:   oldStoreName,
 			loadedStore: newStoreName,
 		},
+		{
+			name:          "add then rename the added tree",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{
+				Added:   []string{oldStoreName},
+				Renamed: []types.StoreRename{{OldKey: oldStoreName, NewKey: newStoreName}},
+			},
+		},
+		{
+			name:          "chained renames",
+			initialStores: []string{oldStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: addedStoreName},
+				{OldKey: addedStoreName, NewKey: newStoreName},
+			}},
+			dataStore:   oldStoreName,
+			loadedStore: newStoreName,
+		},
+		{
+			name:          "rename an added tree twice",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{addedStoreName, newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{
+				Added: []string{oldStoreName},
+				Renamed: []types.StoreRename{
+					{OldKey: oldStoreName, NewKey: newStoreName},
+					{OldKey: oldStoreName, NewKey: addedStoreName},
+				},
+			},
+		},
+		{
+			name:          "rename onto existing tree, then rename both",
+			initialStores: []string{oldStoreName, orphanStoreName, testStoreName},
+			mountedStores: []string{addedStoreName, newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: orphanStoreName},
+				{OldKey: orphanStoreName, NewKey: newStoreName},
+				{OldKey: orphanStoreName, NewKey: addedStoreName},
+			}},
+		},
+		{
+			name:          "chained renames from missing tree",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: addedStoreName},
+				{OldKey: addedStoreName, NewKey: newStoreName},
+			}},
+		},
+		{
+			name:          "rename missing tree to itself",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades:      &types.StoreUpgrades{Renamed: []types.StoreRename{{OldKey: newStoreName, NewKey: newStoreName}}},
+		},
+		{
+			name:          "rename missing tree",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{{
+				OldKey: oldStoreName,
+				NewKey: newStoreName,
+			}}},
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			db, err := memiavl.Load(dir, memiavl.Options{
-				CreateIfMissing:   true,
-				InitialStores:     tc.initialStores,
-				AsyncCommitBuffer: -1,
-			}, TestAppChainID)
-			require.NoError(t, err)
-			if tc.dataStore != "" {
-				require.NoError(t, db.ApplyChangeSet(tc.dataStore, memiavl.ChangeSet{Pairs: []*memiavl.KVPair{{Key: []byte("k"), Value: []byte("v")}}}))
-			}
-			_, err = db.Commit()
-			require.NoError(t, err)
-			require.NoError(t, db.Close())
+			dir := setupMemIAVL(t, tc.initialStores, tc.dataStore)
 
 			store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
 			keys := make(map[string]*types.KVStoreKey, len(tc.mountedStores))
@@ -174,24 +276,37 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 	}
 }
 
-func TestLoadLatestVersionAndUpgradeRejectsUnexpectedMemiAVLTree(t *testing.T) {
+func TestLoadLatestVersionAndUpgradeRejectsMemiAVLTreeMismatch(t *testing.T) {
+	const unexpectedOrphan = "memiavl tree membership mismatch: missing=[] unexpected=[orphan]"
+	const consumedOld = "rename from memiavl tree old that an earlier upgrade entry already deleted or renamed"
+
 	tests := []struct {
 		name          string
 		initialStores []string
 		mountedStores []string
 		upgrades      *types.StoreUpgrades
+		err           string
 	}{
 		{
 			name:          "add",
 			initialStores: []string{orphanStoreName, testStoreName},
 			mountedStores: []string{addedStoreName, testStoreName},
 			upgrades:      &types.StoreUpgrades{Added: []string{addedStoreName}},
+			err:           unexpectedOrphan,
 		},
 		{
 			name:          "delete",
 			initialStores: []string{deletedStoreName, orphanStoreName, testStoreName},
 			mountedStores: []string{testStoreName},
 			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName}},
+			err:           unexpectedOrphan,
+		},
+		{
+			name:          "delete missing tree, keep leftover",
+			initialStores: []string{orphanStoreName, testStoreName},
+			mountedStores: []string{testStoreName},
+			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName}},
+			err:           unexpectedOrphan,
 		},
 		{
 			name:          "rename",
@@ -201,30 +316,147 @@ func TestLoadLatestVersionAndUpgradeRejectsUnexpectedMemiAVLTree(t *testing.T) {
 				OldKey: oldStoreName,
 				NewKey: newStoreName,
 			}}},
+			err: unexpectedOrphan,
+		},
+		{
+			name:          "rename the same tree twice",
+			initialStores: []string{oldStoreName, testStoreName},
+			mountedStores: []string{addedStoreName, newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: newStoreName},
+				{OldKey: oldStoreName, NewKey: addedStoreName},
+			}},
+			err: consumedOld,
+		},
+		{
+			name:          "delete then rename the deleted tree",
+			initialStores: []string{oldStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{
+				Deleted: []string{oldStoreName},
+				Renamed: []types.StoreRename{{OldKey: oldStoreName, NewKey: newStoreName}},
+			},
+			err: consumedOld,
+		},
+		{
+			name:          "rename missing tree, keep leftover",
+			initialStores: []string{orphanStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{{
+				OldKey: oldStoreName,
+				NewKey: newStoreName,
+			}}},
+			err: unexpectedOrphan,
+		},
+		{
+			name:          "rename missing tree onto existing tree",
+			initialStores: []string{newStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{{
+				OldKey: oldStoreName,
+				NewKey: newStoreName,
+			}}},
+			err: "memiavl tree name conflicts: new",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			db, err := memiavl.Load(dir, memiavl.Options{
-				CreateIfMissing:   true,
-				InitialStores:     tc.initialStores,
-				AsyncCommitBuffer: -1,
-			}, TestAppChainID)
-			require.NoError(t, err)
-			_, err = db.Commit()
-			require.NoError(t, err)
-			require.NoError(t, db.Close())
+			dir := setupMemIAVL(t, tc.initialStores, "")
 
 			store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
 			for _, name := range tc.mountedStores {
 				store.MountStoreWithDB(types.NewKVStoreKey(name), types.StoreTypeIAVL, nil)
 			}
 
-			err = store.LoadLatestVersionAndUpgrade(tc.upgrades)
-			require.ErrorContains(t, err, "memiavl tree membership mismatch")
-			require.ErrorContains(t, err, "unexpected=[orphan]")
+			require.ErrorContains(t, store.LoadLatestVersionAndUpgrade(tc.upgrades), tc.err)
+		})
+	}
+}
+
+func TestMemiAVLTreeUpgradeAlignsAppHashAcrossNodes(t *testing.T) {
+	testCases := []struct {
+		name          string
+		nodeStores    [2][]string
+		mountedStores []string
+		upgrades      *types.StoreUpgrades
+		dataStore     string
+	}{
+		{
+			name:          "delete leftover",
+			nodeStores:    [2][]string{{orphanStoreName, testStoreName}, {testStoreName}},
+			mountedStores: []string{testStoreName},
+			upgrades:      &types.StoreUpgrades{Deleted: []string{orphanStoreName}},
+		},
+		{
+			name:          "delete and re-add, data on one node",
+			nodeStores:    [2][]string{{addedStoreName, testStoreName}, {testStoreName}},
+			mountedStores: []string{addedStoreName, testStoreName},
+			upgrades:      &types.StoreUpgrades{Deleted: []string{addedStoreName}, Added: []string{addedStoreName}},
+			dataStore:     addedStoreName,
+		},
+		{
+			name:          "rename empty tree missing on one node",
+			nodeStores:    [2][]string{{oldStoreName, testStoreName}, {testStoreName}},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{{
+				OldKey: oldStoreName,
+				NewKey: newStoreName,
+			}}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			openStore := func(dir string) (*Store, map[string]types.StoreKey) {
+				store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
+				keys := make(map[string]types.StoreKey, len(tc.mountedStores))
+				for _, name := range tc.mountedStores {
+					keys[name] = types.NewKVStoreKey(name)
+					store.MountStoreWithDB(keys[name], types.StoreTypeIAVL, nil)
+				}
+				return store, keys
+			}
+			requireEmptied := func(store *Store, keys map[string]types.StoreKey) {
+				if key, ok := keys[tc.dataStore]; ok {
+					require.Nil(t, store.GetKVStore(key).Get([]byte("k")))
+				}
+			}
+
+			var dirs [2]string
+			var before [2][]byte
+			for i, initialStores := range tc.nodeStores {
+				dataStore := ""
+				if slices.Contains(initialStores, tc.dataStore) {
+					dataStore = tc.dataStore
+				}
+				dirs[i] = setupMemIAVL(t, initialStores, dataStore)
+
+				db, err := memiavl.Load(dirs[i], memiavl.Options{ReadOnly: true}, TestAppChainID)
+				require.NoError(t, err)
+				before[i] = convertCommitInfo(db.LastCommitInfo()).Hash()
+				require.NoError(t, db.Close())
+			}
+			// Every memiavl tree is part of the commit info, so the nodes start with different hashes.
+			require.NotEqual(t, before[0], before[1])
+
+			var after, restarted [2]types.CommitID
+			for i, dir := range dirs {
+				store, keys := openStore(dir)
+				require.NoError(t, store.LoadLatestVersionAndUpgrade(tc.upgrades))
+				requireEmptied(store, keys)
+				after[i] = store.Commit()
+				require.NoError(t, store.Close())
+
+				// The restart replays the upgrade from the WAL, so each node's log must hold only the upgrades it applied.
+				store, keys = openStore(dir)
+				require.NoError(t, store.LoadLatestVersion())
+				requireEmptied(store, keys)
+				restarted[i] = store.LastCommitID()
+				require.NoError(t, store.Close())
+			}
+			require.Equal(t, after[0], after[1])
+			require.Equal(t, after, restarted)
 		})
 	}
 }
