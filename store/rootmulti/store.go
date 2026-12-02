@@ -591,11 +591,9 @@ func (rs *Store) LoadVersionAndUpgrade(version int64, upgrades *types.StoreUpgra
 // memiavlTreeUpgrades skips deletes of trees the node doesn't have and turns renames into adds when the old tree is absent both at load and at that point in the batch, as the SDK does.
 func (rs *Store) memiavlTreeUpgrades(db *memiavl.DB, upgrades *types.StoreUpgrades) ([]*memiavl.TreeNameUpgrade, error) {
 	trees := db.Trees()
-	loaded := make(map[string]struct{}, len(trees))
 	// Count trees per name as the batch goes: memiavl applies entries in order and allows duplicate names until the end.
 	treeCounts := make(map[string]int, len(trees))
 	for _, tree := range trees {
-		loaded[tree.Name] = struct{}{}
 		treeCounts[tree.Name]++
 	}
 
@@ -615,7 +613,7 @@ func (rs *Store) memiavlTreeUpgrades(db *memiavl.DB, upgrades *types.StoreUpgrad
 	}
 	for _, rename := range upgrades.Renamed {
 		if treeCounts[rename.OldKey] == 0 {
-			if _, ok := loaded[rename.OldKey]; ok {
+			if db.TreeByName(rename.OldKey) != nil {
 				// The SDK would copy the old tree's committed data, which an empty tree would silently diverge from.
 				return nil, fmt.Errorf("rename from memiavl tree %s that an earlier upgrade entry already deleted or renamed", rename.OldKey)
 			}
