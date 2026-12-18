@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
+	"sync"
 
 	"github.com/cosmos/iavl"
 	"github.com/crypto-org-chain/cronos-store/versiondb"
@@ -17,7 +19,9 @@ import (
 const (
 	TimestampSize = 8
 
-	StorePrefixTpl   = "s/k:%s/"
+	StorePrefixTpl   = storeKeyHead + "%s" + storeKeySep
+	storeKeyHead     = "s/k:"
+	storeKeySep      = "/"
 	latestVersionKey = "s/latest"
 
 	ImportCommitBatchSize = 10000
@@ -31,10 +35,26 @@ var (
 	defaultWriteOpts     = grocksdb.NewDefaultWriteOptions()
 	defaultSyncWriteOpts = grocksdb.NewDefaultWriteOptions()
 	defaultReadOpts      = grocksdb.NewDefaultReadOptions()
+
+	// latestReadOpts is shared by concurrent reads and must never be mutated.
+	latestReadOpts = newTSReadOptions(nil)
+
+	versionedReadOptsPool = sync.Pool{New: func() any {
+		ro := &versionedReadOpts{opts: grocksdb.NewDefaultReadOptions(), ts: make([]byte, TimestampSize)}
+		// sync.Pool drops idle entries on GC without freeing the C object.
+		runtime.AddCleanup(ro, (*grocksdb.ReadOptions).Destroy, ro.opts)
+		return ro
+	}}
 )
 
 func init() {
 	defaultSyncWriteOpts.SetSync(true)
+}
+
+// versionedReadOpts keeps ts in its own allocation: opts references it, and the cleanup must not keep ro reachable.
+type versionedReadOpts struct {
+	opts *grocksdb.ReadOptions
+	ts   []byte
 }
 
 type Store struct {
@@ -82,8 +102,9 @@ func (s Store) PutAtVersion(version int64, changeSet []*types.StoreKVPair) error
 	defer batch.Destroy()
 	batch.Put([]byte(latestVersionKey), ts[:])
 
+	var key []byte
 	for _, pair := range changeSet {
-		key := prependStoreKey(pair.StoreKey, pair.Key)
+		key = appendStoreKey(key[:0], pair.StoreKey, pair.Key)
 		if pair.Delete {
 			batch.DeleteCFWithTS(s.cfHandle, key, ts[:])
 		} else {
@@ -95,26 +116,34 @@ func (s Store) PutAtVersion(version int64, changeSet []*types.StoreKVPair) error
 }
 
 func (s Store) GetAtVersionSlice(storeKey string, key []byte, version *int64) (*grocksdb.Slice, error) {
-	readOpts := newTSReadOptions(version)
-	defer readOpts.Destroy() // safe: GetCFWithTS completes synchronously before this function returns
-	value, ts, err := s.db.GetCFWithTS(
-		readOpts,
-		s.cfHandle,
-		prependStoreKey(storeKey, key),
-	)
+	key = prependStoreKey(storeKey, key)
+	if version == nil {
+		return s.getSlice(latestReadOpts, key)
+	}
+
+	ro := versionedReadOptsPool.Get().(*versionedReadOpts)
+	defer versionedReadOptsPool.Put(ro) // safe: the read completes synchronously before this function returns
+	binary.LittleEndian.PutUint64(ro.ts, uint64(*version))
+	ro.opts.SetTimestamp(ro.ts)
+	return s.getSlice(ro.opts, key)
+}
+
+func (s Store) getSlice(readOpts *grocksdb.ReadOptions, key []byte) (*grocksdb.Slice, error) {
+	if !s.skipVersionZero {
+		return s.db.GetCF(readOpts, s.cfHandle, key)
+	}
+
+	value, ts, err := s.db.GetCFWithTS(readOpts, s.cfHandle, key)
 	if err != nil {
 		return nil, err
 	}
 	defer ts.Free()
 
-	if value.Exists() && s.skipVersionZero {
-		if binary.LittleEndian.Uint64(ts.Data()) == 0 {
-			value.Free() // not returned to the caller on this path; free the C buffer
-			return grocksdb.NewSlice(nil, 0), nil
-		}
+	if value.Exists() && binary.LittleEndian.Uint64(ts.Data()) == 0 {
+		value.Free() // not returned to the caller on this path; free the C buffer
+		return grocksdb.NewSlice(nil, 0), nil
 	}
-
-	return value, err
+	return value, nil
 }
 
 // GetAtVersion implements VersionStore interface
@@ -165,13 +194,7 @@ func (s Store) iteratorAtVersion(storeKey string, start, end []byte, version *in
 		return nil, errKeyEmpty
 	}
 
-	prefix := storePrefix(storeKey)
-	domainStart, domainEnd := start, end
-	start, end = iterateWithPrefix(prefix, start, end)
-
-	readOpts := newTSReadOptions(version)
-	itr := s.db.NewIteratorCF(readOpts, s.cfHandle)
-	return newRocksDBIterator(itr, prefix, start, end, domainStart, domainEnd, reverse, s.skipVersionZero, readOpts), nil
+	return newRocksDBIterator(s.db, s.cfHandle, newTSReadOptions(version), storePrefix(storeKey), start, end, reverse, s.skipVersionZero), nil
 }
 
 // FeedChangeSet is used to migrate legacy change sets into versiondb
@@ -179,13 +202,12 @@ func (s Store) FeedChangeSet(version int64, store string, changeSet *iavl.Change
 	var ts [TimestampSize]byte
 	binary.LittleEndian.PutUint64(ts[:], uint64(version))
 
-	prefix := storePrefix(store)
-
 	batch := grocksdb.NewWriteBatch()
 	defer batch.Destroy()
 
+	var key []byte
 	for _, pair := range changeSet.Pairs {
-		key := cloneAppend(prefix, pair.Key)
+		key = appendStoreKey(key[:0], store, pair.Key)
 
 		if pair.Delete {
 			batch.DeleteCFWithTS(s.cfHandle, key, ts[:])
@@ -207,9 +229,12 @@ func (s Store) Import(version int64, ch <-chan versiondb.ImportEntry) error {
 	var ts [TimestampSize]byte
 	binary.LittleEndian.PutUint64(ts[:], uint64(version))
 
-	var counter int
+	var (
+		counter int
+		key     []byte
+	)
 	for entry := range ch {
-		key := cloneAppend(storePrefix(entry.StoreKey), entry.Key)
+		key = appendStoreKey(key[:0], entry.StoreKey, entry.Key)
 		batch.PutCFWithTS(s.cfHandle, key, ts[:], entry.Value)
 
 		counter++
@@ -275,11 +300,11 @@ func (s Store) fixDataStore(storeName string, dryRun bool) error {
 		defer batch.Destroy()
 	}
 
-	prefix := storePrefix(storeName)
 	readOpts := grocksdb.NewDefaultReadOptions()
 	defer readOpts.Destroy()
+	var realKey []byte
 	for _, pair := range pairs {
-		realKey := cloneAppend(prefix, pair.Key)
+		realKey = appendStoreKey(realKey[:0], storeName, pair.Key)
 
 		readOpts.SetTimestamp(pair.Timestamp)
 		oldValue, oldTimestamp, err := s.db.GetCFWithTS(readOpts, s.cfHandle, realKey)
@@ -363,12 +388,20 @@ func newTSReadOptions(version *int64) *grocksdb.ReadOptions {
 }
 
 func storePrefix(storeKey string) []byte {
-	return []byte(fmt.Sprintf(StorePrefixTpl, storeKey))
+	return prependStoreKey(storeKey, nil)
 }
 
 // prependStoreKey prepends storeKey to the key
 func prependStoreKey(storeKey string, key []byte) []byte {
-	return append(storePrefix(storeKey), key...)
+	return appendStoreKey(make([]byte, 0, len(storeKeyHead)+len(storeKey)+len(storeKeySep)+len(key)), storeKey, key)
+}
+
+// appendStoreKey appends key with its StorePrefixTpl prefix to dst; write batches copy keys, so a reused dst is safe there.
+func appendStoreKey(dst []byte, storeKey string, key []byte) []byte {
+	dst = append(dst, storeKeyHead...)
+	dst = append(dst, storeKey...)
+	dst = append(dst, storeKeySep...)
+	return append(dst, key...)
 }
 
 func cloneAppend(bz, tail []byte) (res []byte) {
