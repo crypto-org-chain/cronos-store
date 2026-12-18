@@ -1,0 +1,44 @@
+version: 2
+# Patch updates auto-merge without human review (dependabot-update-all.yml), so every ecosystem
+# lets fresh releases age before a version update; security updates skip the cooldown.
+updates:
+- package-ecosystem: github-actions
+  directory: "/"
+  schedule:
+    interval: daily
+    time: "10:00"
+  cooldown:
+    default-days: 3
+  open-pull-requests-limit: 5
+  labels:
+  - dependencies
+  commit-message:
+    prefix: build
+    include: scope
+  groups:
+    gh-actions:
+      patterns:
+      - "*"
+# Not grouped: dependabot-update-all.yml updates a single dependency per PR.
+- package-ecosystem: gomod
+  directories:
+  - "/memiavl"
+  - "/store"
+  - "/versiondb"
+  schedule:
+    interval: daily
+    time: "10:00"
+  cooldown:
+    default-days: 3
+  open-pull-requests-limit: 10
+  labels:
+  - dependencies
+  commit-message:
+    prefix: build
+    include: scope
+  ignore:
+  # Replaced in go.mod (the crypto-org-chain fork, ../memiavl); bump the replace instead.
+  - dependency-name: "github.com/cosmos/cosmos-sdk"
+  - dependency-name: "github.com/crypto-org-chain/cronos-store/*"
+  # Must match the RocksDB version built in build.yml and lint.yml; bump together.
+  - dependency-name: "github.com/linxGnu/grocksdb"
