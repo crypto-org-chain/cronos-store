@@ -25,6 +25,7 @@ type Node interface {
 	Value() []byte
 	Left() Node
 	Right() Node
+	// Hash may alias node or snapshot memory; use SafeHash to retain it.
 	Hash() []byte
 
 	// SafeHash returns byte slice that's safe to retain
@@ -195,15 +196,17 @@ func HashNode(node Node) []byte {
 	if node == nil {
 		return nil
 	}
+	return hashNodeInto(node, nil)
+}
+
+func hashNodeInto(node Node, dst []byte) []byte {
 	h := sha256Pool.Get().(hash.Hash)
+	defer sha256Pool.Put(h)
 	h.Reset()
 	if err := writeHashBytes(node, h); err != nil {
-		sha256Pool.Put(h)
 		panic(err)
 	}
-	result := h.Sum(nil)
-	sha256Pool.Put(h)
-	return result
+	return h.Sum(dst)
 }
 
 // VerifyHash compare node's cached hash with computed one
