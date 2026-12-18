@@ -17,6 +17,7 @@ import (
 	protoio "github.com/cosmos/gogoproto/io"
 	"github.com/crypto-org-chain/cronos-store/memiavl"
 	"github.com/crypto-org-chain/cronos-store/store/memiavlstore"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	log "cosmossdk.io/log/v2"
@@ -698,30 +699,90 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 
 	cache := store.historicalDBCache
 	targetVersion := versions[0]
-	loadFn := func() (*memiavl.DB, error) {
-		return loadAtVersion(store.dir, store.opts, store.chainId, targetVersion)
+	blockedLoad := func(unblock <-chan struct{}) func() (*memiavl.DB, error) {
+		return func() (*memiavl.DB, error) {
+			<-unblock
+			return loadAtVersion(store.dir, store.opts, store.chainId, targetVersion)
+		}
+	}
+	borrowAsync := func(load func() (*memiavl.DB, error)) <-chan *historicalDBEntry {
+		ch := make(chan *historicalDBEntry, 1)
+		go func() {
+			e, err := cache.borrow(targetVersion, load)
+			assert.NoError(t, err)
+			ch <- e
+		}()
+		return ch
+	}
+	loadingCall := func() *historicalDBLoad {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		return cache.loading[targetVersion]
+	}
+	waitForWaiters := func(call *historicalDBLoad, n int) {
+		require.Eventually(t, func() bool {
+			cache.mu.Lock()
+			defer cache.mu.Unlock()
+			return call.waiters == n
+		}, 10*time.Second, time.Millisecond)
 	}
 
-	racing, err := cache.borrow(targetVersion, func() (*memiavl.DB, error) {
-		db, err := loadFn()
-		// a reload lands between the load and caching its result.
-		require.NoError(t, cache.invalidate())
-		return db, err
-	})
-	require.NoError(t, err)
-	require.EqualValues(t, targetVersion, racing.db.Version())
-	cache.mu.Lock()
-	require.Empty(t, cache.entries)
-	cache.mu.Unlock()
-	cache.release(racing)
-	require.Empty(t, racing.db.Trees(), "the uncached DB must be closed on release")
+	const staleBorrowers = 3
+	unblockStale := make(chan struct{})
+	staleLoad := blockedLoad(unblockStale)
+	stale := make([]<-chan *historicalDBEntry, staleBorrowers)
+	for i := range stale {
+		stale[i] = borrowAsync(staleLoad)
+	}
+	require.Eventually(t, func() bool { return loadingCall() != nil }, 10*time.Second, time.Millisecond)
+	staleCall := loadingCall()
+	waitForWaiters(staleCall, staleBorrowers-1)
 
-	entry, err := cache.borrow(targetVersion, loadFn)
-	require.NoError(t, err)
-	defer cache.release(entry)
-	cache.mu.Lock()
-	require.Len(t, cache.entries, 1)
-	cache.mu.Unlock()
+	// a reload lands while the stale load is in flight.
+	require.NoError(t, cache.invalidate())
+
+	unblockFresh := make(chan struct{})
+	fresh := []<-chan *historicalDBEntry{borrowAsync(blockedLoad(unblockFresh))}
+	require.Eventually(t, func() bool { c := loadingCall(); return c != nil && c != staleCall }, 10*time.Second, time.Millisecond,
+		"a borrower after invalidate joined the load over the old directory")
+	freshCall := loadingCall()
+
+	close(unblockStale)
+	var racing *historicalDBEntry
+	for i, ch := range stale {
+		e := <-ch
+		if i == 0 {
+			racing = e
+		}
+		require.Same(t, racing, e)
+	}
+	require.Equal(t, staleBorrowers, racing.refs)
+	require.Empty(t, cachedEntries(cache))
+	require.Same(t, freshCall, loadingCall(), "the stale load must not drop the fresh one")
+
+	fresh = append(fresh, borrowAsync(blockedLoad(unblockFresh)))
+	waitForWaiters(freshCall, 1)
+	close(unblockFresh)
+	freshEntry := <-fresh[0]
+	require.Same(t, freshEntry, <-fresh[1])
+	require.NotSame(t, freshEntry, racing)
+	require.Equal(t, []*historicalDBEntry{freshEntry}, cachedEntries(cache))
+
+	for range staleBorrowers - 1 {
+		cache.release(racing)
+		require.NotEmpty(t, racing.db.Trees(), "the uncached DB must stay open while borrowed")
+	}
+	cache.release(racing)
+	require.Empty(t, racing.db.Trees(), "the uncached DB must be closed on its last release")
+	cache.release(freshEntry)
+	cache.release(freshEntry)
+	require.Empty(t, cache.loadSem)
+}
+
+func cachedEntries(c *historicalDBCache) []*historicalDBEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.entries)
 }
 
 func TestCacheMultiStoreWithVersionCloser(t *testing.T) {
@@ -747,6 +808,8 @@ func TestCacheMultiStoreWithVersionCloser(t *testing.T) {
 
 	cms, err := rs.CacheMultiStoreWithVersion(1)
 	require.NoError(t, err)
+	cms2, err := rs.CacheMultiStoreWithVersion(1)
+	require.NoError(t, err)
 
 	closer, ok := cms.(io.Closer)
 	require.True(t, ok, "CacheMultiStoreWithVersion must return an io.Closer")
@@ -754,7 +817,126 @@ func TestCacheMultiStoreWithVersionCloser(t *testing.T) {
 	val := cms.GetKVStore(key).Get([]byte("k"))
 	require.Equal(t, []byte("v"), val)
 
+	entry := cachedHistoricalEntry(t, rs.historicalDBCache, 1)
+	require.Equal(t, 2, entry.refs, "both stores should share one cached DB")
+
+	// A double Close must not release the other store's borrow.
 	require.NoError(t, closer.Close())
+	require.NoError(t, closer.Close())
+	require.Equal(t, 1, cachedHistoricalEntry(t, rs.historicalDBCache, 1).refs)
+	require.Nil(t, cms2.GetKVStore(key).Get([]byte("k2")))
+	require.Equal(t, []byte("v"), cms2.GetKVStore(key).Get([]byte("k")))
+
+	require.NoError(t, cms2.(io.Closer).Close())
+	require.Equal(t, 0, cachedHistoricalEntry(t, rs.historicalDBCache, 1).refs)
+}
+
+func cachedHistoricalEntry(t *testing.T, c *historicalDBCache, version int64) historicalDBEntry {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, e := range c.entries {
+		if e.version == version {
+			return *e
+		}
+	}
+	t.Fatalf("version %d not cached", version)
+	return historicalDBEntry{}
+}
+
+// Concurrent misses for one version must share a single load and see its
+// outcome, and a failed load must not stick: the next borrow loads again.
+func TestHistoricalDBCacheSingleflight(t *testing.T) {
+	store, versions := newTestStore(t, 2)
+	t.Cleanup(func() { store.Close() })
+	version := versions[0]
+	loadOK := func() (*memiavl.DB, error) {
+		return loadAtVersion(store.dir, store.opts, store.chainId, version)
+	}
+	errLoad := stderrors.New("load failed")
+
+	testCases := []struct {
+		name       string
+		load       func() (*memiavl.DB, error)
+		midLoad    func(c *historicalDBCache)
+		wantErr    string
+		wantFailed int // the panicking loader itself returns nothing
+	}{
+		{"load succeeds", loadOK, nil, "", 0},
+		{"load fails", func() (*memiavl.DB, error) { return nil, errLoad }, nil, errLoad.Error(), 8},
+		{"load panics", func() (*memiavl.DB, error) { panic("boom") }, nil, "did not complete", 7},
+		{"cache closed mid-load", loadOK, func(c *historicalDBCache) { require.NoError(t, c.close()) }, errHistoricalDBCacheClosed.Error(), 8},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			const borrowers = 8
+			cache := newHistoricalDBCache(2)
+			t.Cleanup(func() { require.NoError(t, cache.close()) })
+
+			var loads atomic.Int32
+			var loaded *memiavl.DB
+			unblock := make(chan struct{})
+			load := func() (*memiavl.DB, error) {
+				loads.Add(1)
+				<-unblock
+				db, err := tc.load()
+				loaded = db
+				return db, err
+			}
+
+			entries := make([]*historicalDBEntry, borrowers)
+			errs := make([]error, borrowers)
+			var wg sync.WaitGroup
+			for i := range borrowers {
+				wg.Go(func() {
+					defer func() { _ = recover() }() // the loader re-panics in the panic case
+					entries[i], errs[i] = cache.borrow(version, load)
+				})
+			}
+
+			require.Eventually(t, func() bool {
+				cache.mu.Lock()
+				defer cache.mu.Unlock()
+				call := cache.loading[version]
+				return call != nil && call.waiters == borrowers-1
+			}, 10*time.Second, time.Millisecond, "borrowers never joined one load")
+			if tc.midLoad != nil {
+				tc.midLoad(cache)
+			}
+			close(unblock)
+			wg.Wait()
+
+			require.Equal(t, int32(1), loads.Load())
+			require.Empty(t, cache.loadSem)
+			var failed int
+			for i := range borrowers {
+				if tc.wantErr == "" {
+					require.NoError(t, errs[i])
+					require.Same(t, entries[0], entries[i])
+					cache.release(entries[i])
+				} else if errs[i] != nil {
+					require.ErrorContains(t, errs[i], tc.wantErr)
+					failed++
+				}
+			}
+			if tc.wantErr == "" {
+				require.Equal(t, 0, cachedHistoricalEntry(t, cache, version).refs)
+				return
+			}
+			require.Equal(t, tc.wantFailed, failed)
+			if loaded != nil {
+				require.Empty(t, loaded.Trees(), "a DB no borrower got must be closed")
+			}
+			if tc.midLoad != nil {
+				return
+			}
+
+			entry, err := cache.borrow(version, loadOK)
+			require.NoError(t, err)
+			cache.release(entry)
+		})
+	}
 }
 
 // TestCacheMultiStoreWithVersionFutureHeight verifies that requesting a

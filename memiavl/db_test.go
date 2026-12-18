@@ -1786,7 +1786,7 @@ func TestLoadAndSnapshotWritesLeaveNoGoroutines(t *testing.T) {
 		cycle func(t *testing.T)
 	}{
 		{
-			// rootmulti opens and closes a read-only DB for every historical-height CacheMultiStoreWithVersion.
+			// rootmulti opens and closes a read-only DB on every historical-height cache miss.
 			name: "read-only load",
 			cycle: func(t *testing.T) {
 				t.Helper()
