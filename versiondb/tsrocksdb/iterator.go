@@ -1,7 +1,6 @@
 package tsrocksdb
 
 import (
-	"bytes"
 	"encoding/binary"
 
 	"github.com/crypto-org-chain/cronos-store/versiondb"
@@ -9,21 +8,23 @@ import (
 )
 
 type rocksDBIterator struct {
-	source             *grocksdb.Iterator
-	prefix, start, end []byte
-	// domainStart, domainEnd are the caller's unprefixed bounds; start/end
-	// get rewritten to the prefixed range used for Valid()'s checks.
-	domainStart, domainEnd []byte
-	isReverse              bool
-	isInvalid              bool
+	source *grocksdb.Iterator
+	prefix []byte
+	// start, end are the caller's unprefixed bounds; rocksdb enforces the prefixed ones set on readOpts.
+	start, end []byte
+	isReverse  bool
 
 	// see: https://github.com/crypto-org-chain/cronos-store/issues/1683
 	skipVersionZero bool
 
-	// readOpts must outlive the iterator because DBIter holds a pointer into the
-	// rocksdb_readoptions_t struct (timestamp_ub_). Destroying ReadOptions while
-	// the iterator is alive causes a dangling pointer and use-after-free.
+	// readOpts must outlive the iterator because DBIter holds pointers into the
+	// rocksdb_readoptions_t struct (timestamp_ub_ and the iterate bounds).
+	// Destroying ReadOptions while the iterator is alive causes a dangling pointer and use-after-free.
 	readOpts *grocksdb.ReadOptions
+
+	// valid, key and value describe the current entry; value is copied out on the first Value call.
+	valid      bool
+	key, value []byte
 
 	// err is captured from source.Err() on Close so Error() remains usable after
 	// source is nilled out.
@@ -32,138 +33,87 @@ type rocksDBIterator struct {
 
 var _ versiondb.Iterator = (*rocksDBIterator)(nil)
 
-func newRocksDBIterator(source *grocksdb.Iterator, prefix, start, end, domainStart, domainEnd []byte, isReverse, skipVersionZero bool, readOpts *grocksdb.ReadOptions) *rocksDBIterator {
+// newRocksDBIterator expects readOpts to carry the prefixed iterate bounds, so seeking to the first or last entry stays in range.
+func newRocksDBIterator(source *grocksdb.Iterator, prefix, start, end []byte, isReverse, skipVersionZero bool, readOpts *grocksdb.ReadOptions) *rocksDBIterator {
 	if isReverse {
-		if end == nil {
-			source.SeekToLast()
-		} else {
-			source.Seek(end)
-			if source.Valid() {
-				eoakey := source.Key() // end or after key
-				defer eoakey.Free()
-				if bytes.Compare(end, eoakey.Data()) <= 0 {
-					source.Prev()
-				}
-			} else {
-				source.SeekToLast()
-			}
-		}
+		source.SeekToLast()
 	} else {
-		if start == nil {
-			source.SeekToFirst()
-		} else {
-			source.Seek(start)
-		}
+		source.SeekToFirst()
 	}
 	it := &rocksDBIterator{
 		source:          source,
 		prefix:          prefix,
 		start:           start,
 		end:             end,
-		domainStart:     domainStart,
-		domainEnd:       domainEnd,
 		isReverse:       isReverse,
-		isInvalid:       false,
 		skipVersionZero: skipVersionZero,
 		readOpts:        readOpts,
 	}
-
-	it.trySkipZeroVersion()
+	it.settle()
 	return it
 }
 
 // Domain implements Iterator. Returns the unprefixed bounds to match Key()'s
 // stripped-prefix output.
 func (itr *rocksDBIterator) Domain() ([]byte, []byte) {
-	return itr.domainStart, itr.domainEnd
+	return itr.start, itr.end
 }
 
 // Valid implements Iterator.
 func (itr *rocksDBIterator) Valid() bool {
-	// Once invalid, forever invalid.
-	if itr.isInvalid {
-		return false
-	}
-
-	// If source has error, invalid.
-	if err := itr.source.Err(); err != nil {
-		itr.isInvalid = true
-		return false
-	}
-
-	// If source is invalid, invalid.
-	if !itr.source.Valid() {
-		itr.isInvalid = true
-		return false
-	}
-
-	// If key is end or past it, invalid.
-	start := itr.start
-	end := itr.end
-	key := itr.source.Key()
-	defer key.Free()
-	if itr.isReverse {
-		if start != nil && bytes.Compare(key.Data(), start) < 0 {
-			itr.isInvalid = true
-			return false
-		}
-	} else {
-		if end != nil && bytes.Compare(end, key.Data()) <= 0 {
-			itr.isInvalid = true
-			return false
-		}
-	}
-
-	// It's valid.
-	return true
+	return itr.valid
 }
 
 // Timestamp implements Iterator.
 func (itr *rocksDBIterator) Timestamp() []byte {
 	itr.assertIsValid()
-	return moveSliceToBytes(itr.source.Timestamp())
+	return copyBytes(itr.source.TimestampSlice().Data())
 }
 
-// Key implements Iterator.
+// Key implements Iterator. The result is shared by calls at the same position and must not be modified.
 func (itr *rocksDBIterator) Key() []byte {
 	itr.assertIsValid()
-	return moveSliceToBytes(itr.source.Key())[len(itr.prefix):]
+	return itr.key
 }
 
-// Value implements Iterator.
+// Value implements Iterator. The result is shared by calls at the same position and must not be modified.
 func (itr *rocksDBIterator) Value() []byte {
 	itr.assertIsValid()
-	return moveSliceToBytes(itr.source.Value())
+	if itr.value == nil {
+		itr.value = copyBytes(itr.source.ValueSlice().Data())
+	}
+	return itr.value
 }
 
 // Next implements Iterator.
 func (itr *rocksDBIterator) Next() {
 	itr.assertIsValid()
+	itr.step()
+	itr.settle()
+}
+
+func (itr *rocksDBIterator) step() {
 	if itr.isReverse {
 		itr.source.Prev()
 	} else {
 		itr.source.Next()
 	}
-
-	itr.trySkipZeroVersion()
 }
 
-func (itr *rocksDBIterator) timestamp() uint64 {
-	ts := itr.source.Timestamp()
-	defer ts.Free()
-	return binary.LittleEndian.Uint64(ts.Data())
-}
-
-func (itr *rocksDBIterator) trySkipZeroVersion() {
-	if itr.skipVersionZero {
-		for itr.Valid() && itr.timestamp() == 0 {
-			if itr.isReverse {
-				itr.source.Prev()
-			} else {
-				itr.source.Next()
-			}
+// settle loads the entry under source, skipping version-zero entries when enabled; once source is invalid the iterator stays invalid.
+func (itr *rocksDBIterator) settle() {
+	itr.value = nil
+	for itr.source.Valid() {
+		if itr.skipVersionZero && binary.LittleEndian.Uint64(itr.source.TimestampSlice().Data()) == 0 {
+			itr.step()
+			continue
 		}
+		itr.valid = true
+		itr.key = copyBytes(itr.source.KeySlice().Data()[len(itr.prefix):])
+		return
 	}
+	itr.valid = false
+	itr.key = nil
 }
 
 // Error implements Iterator.
@@ -176,7 +126,8 @@ func (itr *rocksDBIterator) Error() error {
 
 // Close implements Iterator.
 func (itr *rocksDBIterator) Close() error {
-	itr.isInvalid = true
+	itr.valid = false
+	itr.key, itr.value = nil, nil
 	if itr.source != nil {
 		itr.err = itr.source.Err()
 		itr.source.Close()
@@ -190,20 +141,23 @@ func (itr *rocksDBIterator) Close() error {
 }
 
 func (itr *rocksDBIterator) assertIsValid() {
-	if !itr.Valid() {
+	if !itr.valid {
 		panic("iterator is invalid")
 	}
 }
 
-// moveSliceToBytes will free the slice and copy out a go []byte
-// This function can be applied on *Slice returned from Key() and Value()
-// of an Iterator, because they are marked as freed.
+// copyBytes copies borrowed C memory into Go; the result is non-nil even when empty and has no spare capacity, so appends never alias it.
+func copyBytes(b []byte) []byte {
+	c := make([]byte, len(b))
+	copy(c, b)
+	return c
+}
+
+// moveSliceToBytes frees s and returns a Go copy of its data, or nil if s holds no data.
 func moveSliceToBytes(s *grocksdb.Slice) []byte {
 	defer s.Free()
 	if !s.Exists() {
 		return nil
 	}
-	v := make([]byte, len(s.Data()))
-	copy(v, s.Data())
-	return v
+	return copyBytes(s.Data())
 }
