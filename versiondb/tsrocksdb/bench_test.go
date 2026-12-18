@@ -1,9 +1,11 @@
 package tsrocksdb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/crypto-org-chain/cronos-store/versiondb"
@@ -36,10 +38,10 @@ func benchChangeSet(r *rand.Rand, storeKey string, keys func(j int) []byte, n in
 		r.Read(val)
 		cs[j] = &types.StoreKVPair{StoreKey: storeKey, Key: keys(j), Value: val}
 	}
+	slices.SortFunc(cs, func(a, b *types.StoreKVPair) int { return bytes.Compare(a.Key, b.Key) })
 	return cs
 }
 
-// newBenchStore writes every key at version 1, then random updates up to benchVersions, and flushes to sst files.
 func newBenchStore(b *testing.B) Store {
 	b.Helper()
 	store, err := NewStore(b.TempDir())
@@ -49,7 +51,8 @@ func newBenchStore(b *testing.B) Store {
 	r := rand.New(rand.NewSource(1))
 	require.NoError(b, store.PutAtVersion(1, benchChangeSet(r, benchStoreKey, benchKey, benchNumKeys)))
 	for v := int64(2); v <= benchVersions; v++ {
-		cs := benchChangeSet(r, benchStoreKey, func(int) []byte { return benchKey(r.Intn(benchNumKeys)) }, benchPerUpdate)
+		updated := r.Perm(benchNumKeys)
+		cs := benchChangeSet(r, benchStoreKey, func(j int) []byte { return benchKey(updated[j]) }, benchPerUpdate)
 		require.NoError(b, store.PutAtVersion(v, cs))
 	}
 	require.NoError(b, store.Flush())
@@ -133,7 +136,6 @@ func BenchmarkIterate1000(b *testing.B) {
 	}
 }
 
-// BenchmarkIterateDeletedTail iterates a range whose end is followed by many deleted keys.
 func BenchmarkIterateDeletedTail(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	require.NoError(b, err)

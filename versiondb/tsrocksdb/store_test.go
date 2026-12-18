@@ -220,12 +220,16 @@ func TestSkipVersionZero(t *testing.T) {
 	key2 := []byte("hello2")
 	key2Wrong := cloneAppend(key2, wrongTz[:])
 	key3 := []byte("hello3")
+	// a longer second wrong key catches a key buffer that is not reset between pairs
+	key4 := []byte("hello4-longer")
+	key4Wrong := cloneAppend(key4, wrongTz[:])
 
 	store, err := NewStore(t.TempDir())
 	require.NoError(t, err)
 
 	err = store.PutAtVersion(0, []*types.StoreKVPair{
 		{StoreKey: storeKey, Key: key2Wrong, Value: []byte{2}},
+		{StoreKey: storeKey, Key: key4Wrong, Value: []byte{4}},
 	})
 	require.NoError(t, err)
 	err = store.PutAtVersion(100, []*types.StoreKVPair{
@@ -249,6 +253,7 @@ func TestSkipVersionZero(t *testing.T) {
 			{Key: key1, Value: []byte{1}},
 			{Key: key2Wrong, Value: []byte{2}},
 			{Key: key3, Value: []byte{3}},
+			{Key: key4Wrong, Value: []byte{4}},
 		},
 		versiondb.ConsumeIterator(t, it),
 	)
@@ -279,4 +284,7 @@ func TestSkipVersionZero(t *testing.T) {
 	bz, err = store.GetAtVersion(storeKey, key2, &i)
 	require.NoError(t, err)
 	require.Equal(t, []byte{2}, bz)
+	bz, err = store.GetAtVersion(storeKey, key4, &i)
+	require.NoError(t, err)
+	require.Equal(t, []byte{4}, bz)
 }
