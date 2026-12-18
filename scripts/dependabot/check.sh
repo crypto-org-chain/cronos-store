@@ -18,7 +18,7 @@ usage: check.sh module NAME
        check.sh go-mod-scope NAME OLD_GO_MOD NEW_GO_MOD
        check.sh go-files EXPECTED_JSON < COMPARE_JSON
 EOF
-  exit 2
+  exit 64
 }
 
 # NAME is exactly one module that may auto-merge.

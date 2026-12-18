@@ -13,7 +13,7 @@ expect() {
   "$check" "$@" <<< "$stdin" > /dev/null 2>&1 || got=$?
   case $got in
     0) result=pass ;;
-    2) result=usage ;;
+    64) result=usage ;;
     *) result=hold ;;
   esac
   if [ "$result" = "$want" ]; then
