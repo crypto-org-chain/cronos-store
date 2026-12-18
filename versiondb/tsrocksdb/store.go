@@ -19,7 +19,9 @@ import (
 const (
 	TimestampSize = 8
 
-	StorePrefixTpl   = "s/k:%s/"
+	StorePrefixTpl   = storeKeyHead + "%s" + storeKeySep
+	storeKeyHead     = "s/k:"
+	storeKeySep      = "/"
 	latestVersionKey = "s/latest"
 
 	ImportCommitBatchSize = 10000
@@ -192,15 +194,7 @@ func (s Store) iteratorAtVersion(storeKey string, start, end []byte, version *in
 		return nil, errKeyEmpty
 	}
 
-	prefix := storePrefix(storeKey)
-	lower, upper := iterateWithPrefix(prefix, start, end)
-
-	readOpts := newTSReadOptions(version)
-	// rocksdb then stops at the bounds instead of stepping over hidden entries past them, such as deleted keys.
-	readOpts.SetIterateLowerBound(lower)
-	readOpts.SetIterateUpperBound(upper)
-	itr := s.db.NewIteratorCF(readOpts, s.cfHandle)
-	return newRocksDBIterator(itr, prefix, start, end, reverse, s.skipVersionZero, readOpts), nil
+	return newRocksDBIterator(s.db, s.cfHandle, newTSReadOptions(version), storePrefix(storeKey), start, end, reverse, s.skipVersionZero), nil
 }
 
 // FeedChangeSet is used to migrate legacy change sets into versiondb
@@ -208,14 +202,12 @@ func (s Store) FeedChangeSet(version int64, store string, changeSet *iavl.Change
 	var ts [TimestampSize]byte
 	binary.LittleEndian.PutUint64(ts[:], uint64(version))
 
-	prefix := storePrefix(store)
-
 	batch := grocksdb.NewWriteBatch()
 	defer batch.Destroy()
 
 	var key []byte
 	for _, pair := range changeSet.Pairs {
-		key = append(append(key[:0], prefix...), pair.Key...)
+		key = appendStoreKey(key[:0], store, pair.Key)
 
 		if pair.Delete {
 			batch.DeleteCFWithTS(s.cfHandle, key, ts[:])
@@ -308,12 +300,11 @@ func (s Store) fixDataStore(storeName string, dryRun bool) error {
 		defer batch.Destroy()
 	}
 
-	prefix := storePrefix(storeName)
 	readOpts := grocksdb.NewDefaultReadOptions()
 	defer readOpts.Destroy()
 	var realKey []byte
 	for _, pair := range pairs {
-		realKey = append(append(realKey[:0], prefix...), pair.Key...)
+		realKey = appendStoreKey(realKey[:0], storeName, pair.Key)
 
 		readOpts.SetTimestamp(pair.Timestamp)
 		oldValue, oldTimestamp, err := s.db.GetCFWithTS(readOpts, s.cfHandle, realKey)
@@ -402,14 +393,14 @@ func storePrefix(storeKey string) []byte {
 
 // prependStoreKey prepends storeKey to the key
 func prependStoreKey(storeKey string, key []byte) []byte {
-	return appendStoreKey(make([]byte, 0, len("s/k:/")+len(storeKey)+len(key)), storeKey, key)
+	return appendStoreKey(make([]byte, 0, len(storeKeyHead)+len(storeKey)+len(storeKeySep)+len(key)), storeKey, key)
 }
 
 // appendStoreKey appends key with its StorePrefixTpl prefix to dst; write batches copy keys, so a reused dst is safe there.
 func appendStoreKey(dst []byte, storeKey string, key []byte) []byte {
-	dst = append(dst, "s/k:"...)
+	dst = append(dst, storeKeyHead...)
 	dst = append(dst, storeKey...)
-	dst = append(dst, '/')
+	dst = append(dst, storeKeySep...)
 	return append(dst, key...)
 }
 

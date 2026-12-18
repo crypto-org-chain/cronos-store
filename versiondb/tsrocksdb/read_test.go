@@ -2,10 +2,12 @@ package tsrocksdb
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 
 	"github.com/crypto-org-chain/cronos-store/versiondb"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/cosmos/cosmos-sdk/store/v2/types"
@@ -32,6 +34,8 @@ func (s *ReadSuite) SetupTest() {
 	store, err := NewStore(s.T().TempDir())
 	s.Require().NoError(err)
 	s.store = store
+	t := s.T()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
 
 	pair := func(storeKey, key string, value []byte) *types.StoreKVPair {
 		return &types.StoreKVPair{StoreKey: storeKey, Key: []byte(key), Value: value, Delete: value == nil}
@@ -156,7 +160,6 @@ func (s *ReadSuite) TestGet() {
 	}
 }
 
-// TestConcurrentVersionedGets checks that pooled read options never carry one Get's version into another.
 func (s *ReadSuite) TestConcurrentVersionedGets() {
 	const versions = 20
 	for v := int64(3); v <= versions; v++ {
@@ -171,7 +174,11 @@ func (s *ReadSuite) TestConcurrentVersionedGets() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 200 {
+			for i := range 200 {
+				if i%50 == 0 {
+					// lets the pool drop entries so their cleanups destroy ReadOptions while other Gets run
+					runtime.GC()
+				}
 				value, err := s.store.GetAtVersion(testStoreKey, []byte("v"), versionPtr(g))
 				if err == nil && (len(value) != 1 || value[0] != byte(g)) {
 					err = fmt.Errorf("version %d read %v", g, value)

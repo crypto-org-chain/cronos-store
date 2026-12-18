@@ -33,8 +33,13 @@ type rocksDBIterator struct {
 
 var _ versiondb.Iterator = (*rocksDBIterator)(nil)
 
-// newRocksDBIterator expects readOpts to carry the prefixed iterate bounds, so seeking to the first or last entry stays in range.
-func newRocksDBIterator(source *grocksdb.Iterator, prefix, start, end []byte, isReverse, skipVersionZero bool, readOpts *grocksdb.ReadOptions) *rocksDBIterator {
+// newRocksDBIterator takes ownership of readOpts and bounds it to prefix+[start, end), so rocksdb never visits other stores' keys
+// and stops at the bounds instead of stepping over hidden entries past them, such as deleted keys.
+func newRocksDBIterator(db *grocksdb.DB, cf *grocksdb.ColumnFamilyHandle, readOpts *grocksdb.ReadOptions, prefix, start, end []byte, isReverse, skipVersionZero bool) *rocksDBIterator {
+	lower, upper := iterateWithPrefix(prefix, start, end)
+	readOpts.SetIterateLowerBound(lower)
+	readOpts.SetIterateUpperBound(upper)
+	source := db.NewIteratorCF(readOpts, cf)
 	if isReverse {
 		source.SeekToLast()
 	} else {
