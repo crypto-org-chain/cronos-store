@@ -1,6 +1,6 @@
 version: 2
 # Allowlisted Go patch updates auto-merge unreviewed (dependabot-update-all.yml), so releases age
-# first; Actions bumps never auto-merge and age only to cut churn. Security updates skip the cooldown.
+# first; Actions bumps never auto-merge and age for their human reviewer. Security updates skip it.
 updates:
 - package-ecosystem: github-actions
   directory: "/"
