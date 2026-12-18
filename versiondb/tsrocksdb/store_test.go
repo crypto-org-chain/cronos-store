@@ -220,7 +220,7 @@ func TestSkipVersionZero(t *testing.T) {
 	key2 := []byte("hello2")
 	key2Wrong := cloneAppend(key2, wrongTz[:])
 	key3 := []byte("hello3")
-	// a longer second wrong key catches a key buffer that is not reset between pairs
+	// a second wrong key catches a key buffer that is not reset between pairs
 	key4 := []byte("hello4-longer")
 	key4Wrong := cloneAppend(key4, wrongTz[:])
 
