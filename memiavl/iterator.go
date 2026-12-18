@@ -1,6 +1,9 @@
 package memiavl
 
-import "bytes"
+import (
+	"bytes"
+	"sort"
+)
 
 type Iterator struct {
 	// domain of iteration, end is exclusive
@@ -17,6 +20,10 @@ type Iterator struct {
 	valid bool
 
 	stack []Node
+
+	// a persisted subtree's leaves are contiguous and sorted, so they are walked by index instead of by descent
+	leafSnapshot      *Snapshot
+	leafLow, leafHigh uint32
 }
 
 func NewIterator(start, end []byte, ascending bool, root Node, zeroCopy bool) *Iterator {
@@ -77,10 +84,23 @@ func (iter *Iterator) Value() []byte {
 func (iter *Iterator) Next() {
 	iter.keyCopy, iter.valueCopy = nil, nil
 
-	for len(iter.stack) > 0 {
+	for {
+		if iter.leafLow < iter.leafHigh {
+			iter.nextLeaf()
+			return
+		}
+		if len(iter.stack) == 0 {
+			break
+		}
+
 		// pop node
 		node := iter.stack[len(iter.stack)-1]
 		iter.stack = iter.stack[:len(iter.stack)-1]
+
+		if persisted, ok := node.(PersistedNode); ok {
+			iter.setLeafRange(persisted)
+			continue
+		}
 
 		key := node.Key()
 		startCmp := bytes.Compare(iter.start, key)
@@ -117,9 +137,48 @@ func (iter *Iterator) Next() {
 	iter.valid = false
 }
 
+// setLeafRange clips the leaves of a persisted subtree to the iterator domain.
+func (iter *Iterator) setLeafRange(node PersistedNode) {
+	snapshot := node.snapshot
+	low, high := node.index, node.index+1
+	if !node.isLeaf {
+		data := node.branchNode()
+		low = getStartLeaf(node.index, data.Size(), uint32(data.PreTrees()))
+		high = getEndLeaf(node.index, uint32(data.PreTrees())) + 1
+	}
+
+	if iter.start != nil && bytes.Compare(snapshot.LeafKey(low), iter.start) < 0 {
+		low += uint32(sort.Search(int(high-low), func(i int) bool {
+			return bytes.Compare(snapshot.LeafKey(low+uint32(i)), iter.start) >= 0
+		}))
+	}
+	if iter.end != nil && low < high && bytes.Compare(snapshot.LeafKey(high-1), iter.end) >= 0 {
+		high = low + uint32(sort.Search(int(high-low), func(i int) bool {
+			return bytes.Compare(snapshot.LeafKey(low+uint32(i)), iter.end) >= 0
+		}))
+	}
+
+	iter.leafSnapshot, iter.leafLow, iter.leafHigh = snapshot, low, high
+}
+
+// nextLeaf emits the next leaf of the active persisted range, which must be non-empty.
+func (iter *Iterator) nextLeaf() {
+	var index uint32
+	if iter.ascending {
+		index = iter.leafLow
+		iter.leafLow++
+	} else {
+		iter.leafHigh--
+		index = iter.leafHigh
+	}
+	iter.key, iter.value = iter.leafSnapshot.LeafKeyValue(index)
+}
+
 // Close implements dbm.Iterator
 func (iter *Iterator) Close() error {
 	iter.valid = false
 	iter.stack = nil
+	iter.leafSnapshot = nil
+	iter.leafLow, iter.leafHigh = 0, 0
 	return nil
 }
