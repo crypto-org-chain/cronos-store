@@ -57,7 +57,7 @@ type historicalDBCache struct {
 type historicalDBLoad struct {
 	done       chan struct{}
 	generation uint64
-	waiters    int // borrowers sharing this load; each gets a ref on success
+	waiters    int // borrowers joining the loader; each gets a ref on success
 	entry      *historicalDBEntry
 	err        error
 }
@@ -117,8 +117,8 @@ func (c *historicalDBCache) borrow(version int64, load func() (*memiavl.DB, erro
 	return call.entry, call.err
 }
 
-// fill runs load outside c.mu so slow I/O doesn't block other borrowers, then
-// publishes the result to every waiter, even if load panics.
+// fill loads outside c.mu so slow I/O doesn't block other borrowers, and
+// publishes the result to every waiter even if load panics.
 func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load func() (*memiavl.DB, error)) {
 	var db *memiavl.DB
 	defer func() {
@@ -156,8 +156,7 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 	db, call.err = load()
 }
 
-// insert adds db as the MRU entry, evicting the LRU one if full. Caller must
-// hold c.mu.
+// insert evicts the LRU entry when full. Caller must hold c.mu.
 func (c *historicalDBCache) insert(version int64, db *memiavl.DB, refs int) *historicalDBEntry {
 	if len(c.entries) >= c.maxSize {
 		oldest := c.entries[len(c.entries)-1]
