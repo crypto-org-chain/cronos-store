@@ -44,13 +44,13 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ github.workspace }}/rocksdb-install
-          key: rocksdb-v10.9.1-${{ runner.os }}-${{ runner.arch }}
+          key: rocksdb-v11.1.2-${{ runner.os }}-${{ runner.arch }}
       - name: build and install rocksdb
         if: steps.cache-rocksdb.outputs.cache-hit != 'true'
         run: |
           git clone https://github.com/facebook/rocksdb.git
           cd rocksdb
-          git checkout v10.9.1
+          git checkout v11.1.2
           mkdir build && cd build
           cmake .. -DCMAKE_BUILD_TYPE=Release -DROCKSDB_BUILD_SHARED=OFF \
             -DWITH_SNAPPY=ON -DWITH_LZ4=ON -DWITH_ZLIB=ON -DWITH_ZSTD=ON \
