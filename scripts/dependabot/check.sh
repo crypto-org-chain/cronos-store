@@ -3,9 +3,9 @@
 # Every subcommand exits 0 only when the PR may auto-merge, so any error holds it.
 set -euo pipefail
 
-# Modules that no production code path of memiavl, store or versiondb calls (testify runs only in
-# test helpers). Any other module can reach the app hash or the on-disk state these modules
-# write, even indirectly through the SDK, so it waits for a human.
+# Modules no production code path calls. testify still compiles into binaries through
+# versiondb/backend_test_utils.go. Any other module can reach the app hash or the on-disk state
+# memiavl and versiondb write, even indirectly through the SDK, so it waits for a human.
 AUTO_MERGE_MODULES=(
   github.com/stretchr/testify
 )
@@ -56,7 +56,7 @@ go-mod-scope() {
 # EXPECTED_JSON maps each path to that blob.
 go-files() {
   local unexpected
-  unexpected=$(jq -r --argjson want "$1" '.files[] |
+  unexpected=$(jq -rn --argjson want "$1" 'input | .files[] |
     select(.previous_filename != null or
       $want[.filename] != (if .status == "removed" then "" else .sha end)) | .filename')
   if [ -n "$unexpected" ]; then

@@ -2,7 +2,9 @@ name: Dependabot
 # Setup: APPROVER_APP_ID and APPROVER_APP_PRIVATE_KEY as Dependabot secrets only (an App with
 # contents and pull-requests write that may dismiss reviews); APP_ID and APP_PRIVATE_KEY (contents,
 # pull-requests and workflows write) in Dependabot secrets and in the master-only
-# dependabot-update-branch environment; "Allow auto-merge" on; required status checks on master.
+# dependabot-update-branch environment; "Allow auto-merge" on; required status checks on master;
+# master requires approval of the most recent push, since a writer's push runs no disarm and would
+# keep the App's approval; no required code-owner review, which the App's approval cannot satisfy.
 # If a disarm job fails, disable auto-merge and dismiss the App's approval on that PR by hand.
 # No `reopened`: Dependabot reopening a PR runs on a branch tip it did not push.
 on:
@@ -27,10 +29,12 @@ env:
 jobs:
   # Gates every later job: only Dependabot-authored, same-repo branches. The actor checks also
   # skip runs started by people, re-runs included, and by update-all's own commit: only
-  # Dependabot-triggered runs receive the Dependabot secrets.
+  # Dependabot-triggered runs receive the Dependabot secrets. pull_request runs the PR's own
+  # workflow file, so the branch check keeps the App keys from a GitHub Actions bump's actions.
   metadata:
     runs-on: ubuntu-latest
     if: >
+      startsWith(github.event.pull_request.head.ref, 'dependabot/go_modules/') &&
       github.actor == 'dependabot[bot]' &&
       github.triggering_actor == 'dependabot[bot]' &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
@@ -43,6 +47,7 @@ jobs:
       package-ecosystem: ${{ steps.meta.outputs.package-ecosystem }}
       dependency-names: ${{ steps.meta.outputs.dependency-names }}
       new-version: ${{ steps.meta.outputs.new-version }}
+      previous-version: ${{ steps.meta.outputs.previous-version }}
       directory: ${{ steps.meta.outputs.directory }}
       auto-merge: ${{ steps.policy.outputs.auto-merge }}
     defaults:
@@ -55,8 +60,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
-      # Go patches only, and no GitHub Actions bumps: auto-merge would run the bumped action with
-      # the approver key before anyone reviewed it.
+      # Go patches only.
       - name: Decide whether to auto-merge
         id: policy
         env:
@@ -108,11 +112,18 @@ jobs:
         env:
           NAME: ${{ needs.metadata.outputs.dependency-names }}
           VERSION: ${{ needs.metadata.outputs.new-version }}
+          PREVIOUS: ${{ needs.metadata.outputs.previous-version }}
           DIRECTORY: ${{ needs.metadata.outputs.directory }}
         run: |
           if ! [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9./_~-]*$ && "$VERSION" =~ ^[0-9A-Za-z.+-]+$ &&
             "$DIRECTORY" =~ ^/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ && -f ".$DIRECTORY/go.mod" ]]; then
             echo "unexpected dependency '$NAME', version '$VERSION' or directory '$DIRECTORY'" >&2
+            exit 1
+          fi
+          # Dependabot's update type is from the version it saw; on a newer master it may not hold.
+          base=$(cd ".$DIRECTORY" && go list -m -f '{{.Version}}' "$NAME")
+          if [ "$base" != "v$PREVIOUS" ]; then
+            echo "master has $NAME $base, Dependabot updated from v$PREVIOUS; wait for its rebase" >&2
             exit 1
           fi
           (cd ".$DIRECTORY" && go get "$NAME@v$VERSION" && go mod tidy)
@@ -187,10 +198,11 @@ jobs:
           echo "oid=$oid" >> "$GITHUB_OUTPUT"
 
   # Approvals can survive pushes, so each Dependabot push first undoes what an earlier run armed;
-  # auto-merge arms again only if this push passes the checks.
+  # auto-merge arms again only if this push passes the checks. Runs even if metadata failed.
   disarm:
     runs-on: ubuntu-latest
     needs: metadata
+    if: "!cancelled() && needs.metadata.result != 'skipped'"
     defaults:
       run:
         shell: bash

@@ -2,6 +2,7 @@ name: Run Lint
 # Lint runs golangci-lint over the entire cronos repository This workflow is
 # run on every pull request and push to master The `golangci` will pass without
 # running if no *.go, go.{mod,sum}, .golangci.yml or lint.yml files changed.
+# The dependabot scripts job always runs.
 on:
   merge_group:
   pull_request:

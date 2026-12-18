@@ -49,6 +49,15 @@ expect "module: node config parser needs review" hold "" module github.com/spf13
 expect "module: unlisted module needs review" hold "" module github.com/klauspost/compress
 expect "module: longer path of an allowed module needs review" hold "" module github.com/stretchr/testify/v2
 expect "module: several modules need review" hold "" module "github.com/stretchr/testify, github.com/golang/snappy"
+sed '/^AUTO_MERGE_MODULES=(/,/^)/c\
+AUTO_MERGE_MODULES=()' "$check" > "$tmp/check-empty.sh"
+if ! out=$(bash "$tmp/check-empty.sh" module github.com/stretchr/testify 2>&1) &&
+  [[ $out == *"needs human review"* ]]; then
+  echo "ok   module: empty allowlist holds everything"
+else
+  echo "FAIL module: empty allowlist"
+  failed=1
+fi
 
 repo=$tmp/repo
 git init -q "$repo"
@@ -91,6 +100,7 @@ expect "go-files: extra file" hold '{"files":[{"filename":"memiavl/db.go","statu
 expect "go-files: file kept that update-all deleted" hold '{"files":[{"filename":"gone.txt","status":"modified","sha":"old"}]}' go-files "$built"
 expect "go-files: rename" hold '{"files":[{"filename":"memiavl/go.mod","previous_filename":"x.mod","status":"renamed","sha":"aaa"}]}' go-files "$built"
 expect "go-files: malformed compare" hold 'not json' go-files "$built"
+expect "go-files: empty compare" hold '' go-files "$built"
 
 expect "unknown subcommand" usage "" usage
 expect "missing argument" usage "" go-files
