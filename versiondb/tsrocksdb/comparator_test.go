@@ -41,6 +41,16 @@ func sign(v int) int {
 	}
 }
 
+func (s *ComparatorSuite) TestVersionDBOptsOwnNativeComparator() {
+	for _, sstFileWriter := range []bool{false, true} {
+		before := liveNativeComparators()
+		opts := NewVersionDBOpts(sstFileWriter)
+		s.Require().Equal(before+1, liveNativeComparators(), "not created, sstFileWriter=%v", sstFileWriter)
+		opts.Destroy()
+		s.Require().Equal(before, liveNativeComparators(), "not owned by opts, sstFileWriter=%v", sstFileWriter)
+	}
+}
+
 func (s *ComparatorSuite) TestCompareTS() {
 	testCases := []struct {
 		name     string

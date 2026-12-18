@@ -44,11 +44,17 @@ static int vdb_compare(void* state, const char* a, size_t alen, const char* b, s
   return -vdb_compare_ts(state, a + alen - VDB_TS_SIZE, VDB_TS_SIZE, b + blen - VDB_TS_SIZE, VDB_TS_SIZE);
 }
 
-static void vdb_destroy(void* state) {}
+// Live native comparators, so tests can check which comparator options own, since both order keys the same.
+static long vdb_live;
+
+static long vdb_live_count(void) { return __atomic_load_n(&vdb_live, __ATOMIC_RELAXED); }
+
+static void vdb_destroy(void* state) { __atomic_sub_fetch(&vdb_live, 1, __ATOMIC_RELAXED); }
 
 static const char* vdb_name(void* state) { return "leveldb.BytewiseComparator.u64ts"; }
 
 static rocksdb_comparator_t* vdb_new_ts_comparator(void) {
+  __atomic_add_fetch(&vdb_live, 1, __ATOMIC_RELAXED);
   return rocksdb_comparator_with_ts_create(NULL, vdb_destroy, vdb_compare, vdb_compare_ts,
                                            vdb_compare_without_ts, vdb_name, VDB_TS_SIZE);
 }
@@ -92,6 +98,8 @@ func nativeCompareTS(a, b []byte) int {
 func nativeCompareWithoutTS(a []byte, aHasTS bool, b []byte, bHasTS bool) int {
 	return int(C.vdb_compare_without_ts(nil, cBytes(a), C.size_t(len(a)), cBool(aHasTS), cBytes(b), C.size_t(len(b)), cBool(bHasTS)))
 }
+
+func liveNativeComparators() int64 { return int64(C.vdb_live_count()) }
 
 // cBytes maps a nil slice to NULL, as grocksdb maps NULL to a nil slice for the Go comparator.
 func cBytes(b []byte) *C.char { return (*C.char)(unsafe.Pointer(unsafe.SliceData(b))) }
