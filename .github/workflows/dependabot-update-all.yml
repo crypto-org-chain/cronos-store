@@ -2,9 +2,9 @@ name: Dependabot
 # Setup: APPROVER_APP_ID and APPROVER_APP_PRIVATE_KEY as Dependabot secrets only (an App with
 # contents and pull-requests write that may dismiss reviews); APP_ID and APP_PRIVATE_KEY (contents,
 # pull-requests and workflows write) in Dependabot secrets and in the master-only
-# dependabot-update-branch environment; "Allow auto-merge" on; required status checks on master;
-# master requires approval of the most recent push, since a writer's push runs no disarm and would
-# keep the App's approval; no required code-owner review, which the App's approval cannot satisfy.
+# dependabot-update-branch environment; "Allow auto-merge" on. On master: required status checks,
+# "Require approvals: 1" and "Require approval of the most recent reviewable push", since a writer's
+# push runs no disarm and would keep the App's approval; no code-owner review, which the App can't give.
 # If a disarm job fails, disable auto-merge and dismiss the App's approval on that PR by hand.
 # No `reopened`: Dependabot reopening a PR runs on a branch tip it did not push.
 on:
@@ -44,7 +44,6 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      package-ecosystem: ${{ steps.meta.outputs.package-ecosystem }}
       dependency-names: ${{ steps.meta.outputs.dependency-names }}
       new-version: ${{ steps.meta.outputs.new-version }}
       previous-version: ${{ steps.meta.outputs.previous-version }}
@@ -60,16 +59,15 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
-      # Go patches only.
+      # Patch updates only; the branch gate already limits this to Go modules.
       - name: Decide whether to auto-merge
         id: policy
         env:
           UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
-          ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
           DEPENDENCY: ${{ steps.meta.outputs.dependency-names }}
         run: |
           auto_merge=false
-          if [ "$UPDATE_TYPE" = version-update:semver-patch ] && [ "$ECOSYSTEM" = go_modules ]; then
+          if [ "$UPDATE_TYPE" = version-update:semver-patch ]; then
             scripts/dependabot/check.sh module "$DEPENDENCY" && auto_merge=true
           fi
           [ "$auto_merge" = true ] || echo "::notice::$DEPENDENCY ($UPDATE_TYPE) waits for human review"
@@ -80,7 +78,6 @@ jobs:
   update-all:
     runs-on: ubuntu-latest
     needs: metadata
-    if: needs.metadata.outputs.package-ecosystem == 'go_modules'
     outputs:
       oid: ${{ steps.commit.outputs.oid }}
       files: ${{ steps.commit.outputs.files }}
@@ -116,16 +113,13 @@ jobs:
           DIRECTORY: ${{ needs.metadata.outputs.directory }}
         run: |
           if ! [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9./_~-]*$ && "$VERSION" =~ ^[0-9A-Za-z.+-]+$ &&
+            "$PREVIOUS" =~ ^[0-9A-Za-z.+-]+$ &&
             "$DIRECTORY" =~ ^/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ && -f ".$DIRECTORY/go.mod" ]]; then
             echo "unexpected dependency '$NAME', version '$VERSION' or directory '$DIRECTORY'" >&2
             exit 1
           fi
           # Dependabot's update type is from the version it saw; on a newer master it may not hold.
-          base=$(cd ".$DIRECTORY" && go list -m -f '{{.Version}}' "$NAME")
-          if [ "$base" != "v$PREVIOUS" ]; then
-            echo "master has $NAME $base, Dependabot updated from v$PREVIOUS; wait for its rebase" >&2
-            exit 1
-          fi
+          scripts/dependabot/check.sh base-version "$NAME" "v$PREVIOUS" ".$DIRECTORY/go.mod"
           (cd ".$DIRECTORY" && go get "$NAME@v$VERSION" && go mod tidy)
           git ls-files -z -- ':(glob)**/go.mod' > "$RUNNER_TEMP/go-mods"
           while IFS= read -r -d '' f; do

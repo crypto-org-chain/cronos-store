@@ -86,6 +86,13 @@ else
   failed=1
 fi
 
+expect "base-version: matches" pass "" base-version github.com/stretchr/testify v1.12.1 "$tmp/base.mod"
+expect "base-version: master moved on" hold "" base-version github.com/stretchr/testify v1.12.0 "$tmp/base.mod"
+expect "base-version: indirect requirement" pass "" base-version golang.org/x/net v0.40.0 "$tmp/base.mod"
+expect "base-version: unrequired module" hold "" base-version golang.org/x/sys v0.30.0 "$tmp/base.mod"
+expect "base-version: empty version" hold "" base-version github.com/stretchr/testify "" "$tmp/base.mod"
+expect "base-version: unreadable go.mod" hold "" base-version github.com/stretchr/testify v1.12.1 "$tmp/missing.mod"
+
 expect "go-mod-scope: only the named module changes" pass "" go-mod-scope github.com/stretchr/testify "$tmp/base.mod" "$tmp/named.mod"
 expect "go-mod-scope: no change" pass "" go-mod-scope github.com/stretchr/testify "$tmp/base.mod" "$tmp/base.mod"
 expect "go-mod-scope: transitive bump" hold "" go-mod-scope github.com/stretchr/testify "$tmp/base.mod" "$tmp/transitive.mod"

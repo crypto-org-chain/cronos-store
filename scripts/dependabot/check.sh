@@ -3,9 +3,9 @@
 # Every subcommand exits 0 only when the PR may auto-merge, so any error holds it.
 set -euo pipefail
 
-# Modules no production code path calls. testify still compiles into binaries through
-# versiondb/backend_test_utils.go. Any other module can reach the app hash or the on-disk state
-# memiavl and versiondb write, even indirectly through the SDK, so it waits for a human.
+# Modules only test code calls; testify also links into binaries through versiondb/backend_test_utils.go,
+# accepted as the exception. Any other module can reach the app hash or the on-disk state memiavl and
+# versiondb write, even indirectly through the SDK, so it waits for a human.
 AUTO_MERGE_MODULES=(
   github.com/stretchr/testify
 )
@@ -14,6 +14,7 @@ usage() {
   cat >&2 <<'EOF'
 usage: check.sh module NAME
        check.sh staged-files < GIT_DIFF_RAW_Z
+       check.sh base-version NAME VERSION GO_MOD
        check.sh go-mod-scope NAME OLD_GO_MOD NEW_GO_MOD
        check.sh go-files EXPECTED_JSON < COMPARE_JSON
 EOF
@@ -36,6 +37,16 @@ module() {
 staged-files() {
   jq -Rsc 'split("\u0000") | .[:-1] | [range(0; length; 2) as $i |
     {key: .[$i + 1], value: (.[$i] | split(" ")[3] | if test("^0+$") then "" else . end)}] | from_entries'
+}
+
+# GO_MOD requires NAME at exactly VERSION.
+base-version() {
+  local have
+  have=$(go mod edit -json "$3" | jq -r --arg name "$1" '.Require[]? | select(.Path == $name) | .Version')
+  if [ "$have" != "$2" ]; then
+    echo "$3 has $1 ${have:-unrequired}, not $2; wait for Dependabot's rebase" >&2
+    return 1
+  fi
 }
 
 # The new go.mod differs from the old one only in NAME's require line.
@@ -68,7 +79,7 @@ go-files() {
 case "${1:-}" in
   module) [ $# = 2 ] || usage ;;
   staged-files) [ $# = 1 ] || usage ;;
-  go-mod-scope) [ $# = 4 ] || usage ;;
+  base-version | go-mod-scope) [ $# = 4 ] || usage ;;
   go-files) [ $# = 2 ] || usage ;;
   *) usage ;;
 esac
