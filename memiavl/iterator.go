@@ -17,6 +17,10 @@ type Iterator struct {
 	valid bool
 
 	stack []Node
+
+	// a persisted subtree's leaves are contiguous and sorted, so they are walked by index instead of by descent
+	leafSnapshot      *Snapshot
+	leafLow, leafHigh uint32
 }
 
 func NewIterator(start, end []byte, ascending bool, root Node, zeroCopy bool) *Iterator {
@@ -77,10 +81,23 @@ func (iter *Iterator) Value() []byte {
 func (iter *Iterator) Next() {
 	iter.keyCopy, iter.valueCopy = nil, nil
 
-	for len(iter.stack) > 0 {
+	for {
+		if iter.leafLow < iter.leafHigh {
+			iter.nextLeaf()
+			return
+		}
+		if len(iter.stack) == 0 {
+			break
+		}
+
 		// pop node
 		node := iter.stack[len(iter.stack)-1]
 		iter.stack = iter.stack[:len(iter.stack)-1]
+
+		if persisted, ok := node.(PersistedNode); ok {
+			iter.setLeafRange(persisted)
+			continue
+		}
 
 		key := node.Key()
 		startCmp := bytes.Compare(iter.start, key)
@@ -117,9 +134,39 @@ func (iter *Iterator) Next() {
 	iter.valid = false
 }
 
+func (iter *Iterator) setLeafRange(node PersistedNode) {
+	start, count := node.leafRange()
+	low, high := start, start+count
+	// Compare the edge leaves first so subtrees fully inside the range skip the binary search.
+	if iter.start != nil && bytes.Compare(node.snapshot.LeafKey(low), iter.start) < 0 {
+		_, offset := node.Get(iter.start)
+		low = start + offset
+	}
+	if iter.end != nil && bytes.Compare(node.snapshot.LeafKey(high-1), iter.end) >= 0 {
+		_, offset := node.Get(iter.end)
+		high = start + offset
+	}
+	iter.leafSnapshot, iter.leafLow, iter.leafHigh = node.snapshot, low, high
+}
+
+// nextLeaf emits the next leaf of the active persisted range, which must be non-empty.
+func (iter *Iterator) nextLeaf() {
+	var index uint32
+	if iter.ascending {
+		index = iter.leafLow
+		iter.leafLow++
+	} else {
+		iter.leafHigh--
+		index = iter.leafHigh
+	}
+	iter.key, iter.value = iter.leafSnapshot.LeafKeyValue(index)
+}
+
 // Close implements dbm.Iterator
 func (iter *Iterator) Close() error {
 	iter.valid = false
 	iter.stack = nil
+	iter.leafSnapshot = nil
+	iter.leafLow, iter.leafHigh = 0, 0
 	return nil
 }
