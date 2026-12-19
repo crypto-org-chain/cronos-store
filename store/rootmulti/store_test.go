@@ -943,38 +943,53 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 // With every load slot held, a request that tried to load would block instead of returning.
 func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 	query := func(rs *Store, height int64) error {
-		_, err := rs.Query(&types.RequestQuery{Path: "/test/key", Data: []byte("k"), Height: height})
+		_, err := rs.Query(&types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k"), Height: height})
 		return err
 	}
 	cacheMultiStore := func(rs *Store, height int64) error {
 		_, err := rs.CacheMultiStoreWithVersion(height)
 		return err
 	}
+	commit := func(t *testing.T, rs *Store, initialVersion int64) {
+		require.NoError(t, rs.SetInitialVersion(initialVersion))
+		rs.Commit()
+		rs.Commit()
+	}
+	latestPlus := func(n int64) func(*testing.T, *Store) int64 {
+		return func(t *testing.T, rs *Store) int64 { commit(t, rs, 1); return rs.LatestVersion() + n }
+	}
+	fixed := func(initialVersion, height int64) func(*testing.T, *Store) int64 {
+		return func(t *testing.T, rs *Store) int64 { commit(t, rs, initialVersion); return height }
+	}
+	belowPrunedSnapshot := func(t *testing.T, rs *Store) int64 {
+		// memiavl switches to a finished snapshot rewrite, and prunes, only on a later commit.
+		require.Eventually(t, func() bool {
+			rs.Commit()
+			return rs.EarliestVersion() > 2
+		}, 10*time.Second, time.Millisecond, "old snapshots must be pruned")
+		return rs.EarliestVersion() - 1
+	}
 
 	testCases := []struct {
-		name           string
-		initialVersion int64
-		height         func(latest int64) int64
-		call           func(*Store, int64) error
+		name   string
+		opts   memiavl.Options
+		height func(*testing.T, *Store) int64
+		call   func(*Store, int64) error
 	}{
-		{"query latest+1", 1, func(latest int64) int64 { return latest + 1 }, query},
-		{"query max uint32", 1, func(int64) int64 { return math.MaxUint32 }, query},
-		{"query beyond uint32", 1, func(int64) int64 { return math.MaxUint32 + 1 }, query},
-		{"query negative", 1, func(int64) int64 { return -1 }, query},
-		{"query below initial version", 100, func(int64) int64 { return 50 }, query},
-		{"cache multistore latest+1", 1, func(latest int64) int64 { return latest + 1 }, cacheMultiStore},
-		{"cache multistore beyond uint32", 1, func(int64) int64 { return math.MaxUint32 + 1 }, cacheMultiStore},
-		{"cache multistore below initial version", 100, func(int64) int64 { return 99 }, cacheMultiStore},
+		{"query latest+1", memiavl.Options{}, latestPlus(1), query},
+		{"query max uint32", memiavl.Options{}, fixed(1, math.MaxUint32), query},
+		{"query beyond uint32", memiavl.Options{}, fixed(1, math.MaxUint32+1), query},
+		{"query negative", memiavl.Options{}, fixed(1, -1), query},
+		{"query below initial version", memiavl.Options{}, fixed(100, 50), query},
+		{"query below pruned snapshot", memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1}, belowPrunedSnapshot, query},
+		{"cache multistore latest+1", memiavl.Options{}, latestPlus(1), cacheMultiStore},
+		{"cache multistore beyond uint32", memiavl.Options{}, fixed(1, math.MaxUint32+1), cacheMultiStore},
+		{"cache multistore below initial version", memiavl.Options{}, fixed(100, 99), cacheMultiStore},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			rs := NewStore(t.TempDir(), log.NewNopLogger(), false, false, TestAppChainID)
-			rs.MountStoreWithDB(types.NewKVStoreKey("test"), types.StoreTypeIAVL, nil)
-			require.NoError(t, rs.LoadLatestVersion())
-			t.Cleanup(func() { rs.Close() })
-			require.NoError(t, rs.SetInitialVersion(tc.initialVersion))
-			rs.Commit()
-			latest := rs.Commit().Version
+			rs, _ := newLoadedStore(t, tc.opts)
+			height := tc.height(t, rs)
 
 			cache := rs.historicalDBCache
 			for i := 0; i < cap(cache.loadSem); i++ {
@@ -987,7 +1002,7 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 			})
 
 			errCh := make(chan error, 1)
-			go func() { errCh <- tc.call(rs, tc.height(latest)) }()
+			go func() { errCh <- tc.call(rs, height) }()
 			select {
 			case err := <-errCh:
 				require.ErrorContains(t, err, "version out of range")
