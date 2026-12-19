@@ -598,7 +598,10 @@ func (rs *Store) acquireForVersion(version int64) (snap *querySnapshot, mounted 
 	}
 	mounted, latest := snap.stores, snap.lastCommitInfo.Version
 	// on error earliest is 0, leaving pruned heights to fail in the load.
-	earliest, _ := snap.db.EarliestVersion()
+	earliest, err := snap.db.EarliestVersion()
+	if err != nil {
+		rs.logger.Error("failed to get earliest version", "err", err)
+	}
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
 	rs.releaseQuerySnapshot(snap)
 	// a load can't serve these heights, but would hold a loadSem slot through a full load attempt.

@@ -985,6 +985,7 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 		{"cache multistore latest+1", memiavl.Options{}, latestPlus(1), cacheMultiStore},
 		{"cache multistore beyond uint32", memiavl.Options{}, fixed(1, math.MaxUint32+1), cacheMultiStore},
 		{"cache multistore below initial version", memiavl.Options{}, fixed(100, 99), cacheMultiStore},
+		{"cache multistore below pruned snapshot", memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1}, belowPrunedSnapshot, cacheMultiStore},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
