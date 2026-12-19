@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"testing"
+	"unsafe"
 
 	db "github.com/cosmos/cosmos-db"
 	"github.com/cosmos/iavl"
@@ -227,6 +228,25 @@ func TestNewKey(t *testing.T) {
 
 	// check root node's key is changed
 	require.Equal(t, []byte("key-3"), tree.root.Key())
+}
+
+func TestRootHashSurvivesInPlaceMutation(t *testing.T) {
+	tree := New(0)
+	tree.set([]byte("a"), []byte("1"))
+	first := tree.RootHash()
+	expected := bytes.Clone(first)
+
+	// the root is newer than cowVersion, so this set mutates it in place and rehashes it
+	tree.set([]byte("a"), []byte("2"))
+	require.NotEqual(t, expected, tree.RootHash())
+	require.Equal(t, expected, first)
+}
+
+func TestMemNodeFitsSizeClass(t *testing.T) {
+	if strconv.IntSize != 64 {
+		t.Skip("size class only holds on 64-bit platforms")
+	}
+	require.Equal(t, uintptr(128), unsafe.Sizeof(MemNode{}))
 }
 
 func TestEmptyTree(t *testing.T) {

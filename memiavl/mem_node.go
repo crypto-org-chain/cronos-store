@@ -6,16 +6,18 @@ import (
 	"io"
 )
 
+// MemNode keeps its hash inline and fills the 128-byte size class on 64-bit platforms.
 type MemNode struct {
 	height  uint8
-	size    int64
+	hashed  bool
 	version uint32
+	size    int64
 	key     []byte
 	value   []byte
 	left    Node
 	right   Node
 
-	hash []byte
+	hash [SizeHash]byte
 }
 
 var _ Node = (*MemNode)(nil)
@@ -66,25 +68,27 @@ func (node *MemNode) Mutate(version, cowVersion uint32) *MemNode {
 		n = &cloned
 	}
 	n.version = version
-	n.hash = nil
+	n.hashed = false
 	return n
 }
 
+// SafeHash copies the hash, since an in-place Mutate and rehash overwrites the bytes Hash returns.
 func (node *MemNode) SafeHash() []byte {
-	return node.Hash()
+	return bytes.Clone(node.Hash())
 }
 
 // Hash Computes the hash of the node without computing its descendants. Must be
 // called on nodes which have descendant node hashes already computed.
+// The result aliases the node and is valid until the node is rehashed.
 func (node *MemNode) Hash() []byte {
 	if node == nil {
 		return nil
 	}
-	if node.hash != nil {
-		return node.hash
+	if !node.hashed {
+		hashNodeInto(node, node.hash[:0])
+		node.hashed = true
 	}
-	node.hash = HashNode(node)
-	return node.hash
+	return node.hash[:]
 }
 
 func (node *MemNode) updateHeightSize() {

@@ -20,7 +20,6 @@ func BenchmarkHashNodeLeaf(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		node.hash = nil
 		_ = HashNode(node)
 	}
 }
@@ -45,7 +44,6 @@ func BenchmarkHashNodeInner(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		inner.hash = nil
 		_ = HashNode(inner)
 	}
 }
@@ -57,7 +55,6 @@ func BenchmarkHashNodeNoPool(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		node.hash = nil
 		h := sha256.New()
 		if err := writeHashBytes(node, h); err != nil {
 			b.Fatal(err)
