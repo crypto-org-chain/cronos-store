@@ -5,6 +5,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"math"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -939,32 +940,60 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 	}
 }
 
-// TestCacheMultiStoreWithVersionFutureHeight verifies that requesting a
-// height beyond the latest committed version errors instead of silently
-// serving state from the latest version (memiavl.Load's fallback behavior).
-func TestCacheMultiStoreWithVersionFutureHeight(t *testing.T) {
-	rs := NewStore(t.TempDir(), log.NewNopLogger(), false, false, TestAppChainID)
-
-	key := types.NewKVStoreKey("test")
-	rs.MountStoreWithDB(key, types.StoreTypeIAVL, nil)
-	require.NoError(t, rs.LoadLatestVersion())
-	t.Cleanup(func() { rs.Close() })
-
-	commitID := rs.Commit()
-	require.Equal(t, int64(1), commitID.Version)
-
-	_, err := rs.CacheMultiStoreWithVersion(100)
-	require.Error(t, err)
-}
-
-// TestQueryFutureHeight is the Query() analog of
-// TestCacheMultiStoreWithVersionFutureHeight, covering the cached load path.
-func TestQueryFutureHeight(t *testing.T) {
-	store, _ := newTestStore(t, 2)
+// A future height must fail before reaching historicalDBCache: with every load slot
+// held, a request that tried to load would block instead of returning.
+func TestFutureHeightSkipsHistoricalLoad(t *testing.T) {
+	store, versions := newTestStore(t, 2)
 	t.Cleanup(func() { store.Close() })
+	latest := versions[len(versions)-1]
 
-	_, err := store.Query(&types.RequestQuery{Path: "/test/key", Data: []byte("k"), Height: 100})
-	require.Error(t, err)
+	cache := store.historicalDBCache
+	for i := 0; i < cap(cache.loadSem); i++ {
+		cache.loadSem <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for len(cache.loadSem) > 0 {
+			<-cache.loadSem
+		}
+	})
+
+	query := func(height int64) error {
+		_, err := store.Query(&types.RequestQuery{Path: "/test/key", Data: []byte("k"), Height: height})
+		return err
+	}
+	cacheMultiStore := func(height int64) error {
+		_, err := store.CacheMultiStoreWithVersion(height)
+		return err
+	}
+
+	testCases := []struct {
+		name   string
+		height int64
+		call   func(int64) error
+	}{
+		{"query latest+1", latest + 1, query},
+		{"query max uint32", math.MaxUint32, query},
+		{"query beyond uint32", math.MaxUint32 + 1, query},
+		{"query negative", -1, query},
+		{"cache multistore latest+1", latest + 1, cacheMultiStore},
+		{"cache multistore beyond uint32", math.MaxUint32 + 1, cacheMultiStore},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			errCh := make(chan error, 1)
+			go func() { errCh <- tc.call(tc.height) }()
+			select {
+			case err := <-errCh:
+				require.ErrorContains(t, err, "version out of range")
+			case <-time.After(5 * time.Second):
+				t.Fatal("request waited for a historical load slot")
+			}
+			cache.mu.Lock()
+			defer cache.mu.Unlock()
+			require.Empty(t, cache.loading)
+			require.Empty(t, cache.entries)
+		})
+	}
 }
 
 func TestQueryUnknownStore(t *testing.T) {

@@ -176,3 +176,28 @@ func BenchmarkLatestHeightCacheMultiStore(b *testing.B) {
 		}
 	}
 }
+
+// a future height must fail without paying for the memiavl.Load in BenchmarkHistoricalLoad
+func BenchmarkFutureHeight(b *testing.B) {
+	store, _ := setupHistoricalBenchStore(b)
+	future := store.LastCommitID().Version + 1
+	req := &types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k"), Height: future}
+
+	b.Run("query", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := store.Query(req); err == nil {
+				b.Fatal("expected an error")
+			}
+		}
+	})
+
+	b.Run("cache_multistore", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := store.CacheMultiStoreWithVersion(future); err == nil {
+				b.Fatal("expected an error")
+			}
+		}
+	})
+}
