@@ -586,8 +586,8 @@ func (rs *Store) borrowHistoricalDB(version int64) (*historicalDBEntry, error) {
 }
 
 // acquireForVersion returns the published snapshot, with a reference to release, when
-// version is 0 or its height, a nil snapshot for an older height, which callers load
-// from disk, and an error for a negative or future height. mounted is the snapshot's stores.
+// version is 0 or its height, a nil snapshot for an older retained height, which callers
+// load from disk, and an error for any other height. mounted is the snapshot's stores.
 func (rs *Store) acquireForVersion(version int64) (snap *querySnapshot, mounted map[types.StoreKey]types.CommitStore, err error) {
 	snap = rs.acquireQuerySnapshot()
 	if snap == nil {
@@ -599,9 +599,9 @@ func (rs *Store) acquireForVersion(version int64) (snap *querySnapshot, mounted 
 	mounted, latest := snap.stores, snap.lastCommitInfo.Version
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
 	rs.releaseQuerySnapshot(snap)
-	// reject future heights before a full load can take a loadSem slot only to fail its version check.
-	if version < 0 || version > latest {
-		return nil, nil, fmt.Errorf("version out of range: %d; latest height is %d", version, latest)
+	// a load can't serve these heights, but would hold a loadSem slot and replay the WAL before failing.
+	if earliest := rs.EarliestVersion(); version < earliest || version > latest {
+		return nil, nil, fmt.Errorf("version out of range: %d; available heights are %d to %d", version, earliest, latest)
 	}
 	return nil, mounted, nil
 }
