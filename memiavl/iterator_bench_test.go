@@ -64,6 +64,7 @@ func BenchmarkIterator(b *testing.B) {
 		{"disk/range100/asc", diskTree, rangeStart, rangeEnd, true, 100},
 		{"disk/range100/desc", diskTree, rangeStart, rangeEnd, false, 100},
 		{"mixed/full/asc", mixedTree, nil, nil, true, keyCount},
+		{"mixed/full/desc", mixedTree, nil, nil, false, keyCount},
 		{"mixed/range100/asc", mixedTree, rangeStart, rangeEnd, true, 100},
 		{"mixed/wideRange/asc", mixedTree, int64ToItemT(1).key, int64ToItemT(keyCount - 1).key, true, keyCount - 2},
 		{"mem/full/asc", tree, nil, nil, true, keyCount},
