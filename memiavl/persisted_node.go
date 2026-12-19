@@ -188,7 +188,7 @@ func (node PersistedNode) Get(key []byte) ([]byte, uint32) {
 	return value, i
 }
 
-// leafRange returns the first leaf index and the leaf count of the subtree.
+// leafRange returns the first leaf index and the leaf count, which is always at least one.
 func (node PersistedNode) leafRange() (start, count uint32) {
 	if node.isLeaf {
 		return node.index, 1
