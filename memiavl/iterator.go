@@ -1,9 +1,6 @@
 package memiavl
 
-import (
-	"bytes"
-	"sort"
-)
+import "bytes"
 
 type Iterator struct {
 	// domain of iteration, end is exclusive
@@ -137,28 +134,18 @@ func (iter *Iterator) Next() {
 	iter.valid = false
 }
 
-// setLeafRange clips the leaves of a persisted subtree to the iterator domain.
 func (iter *Iterator) setLeafRange(node PersistedNode) {
-	snapshot := node.snapshot
-	low, high := node.index, node.index+1
-	if !node.isLeaf {
-		data := node.branchNode()
-		low = getStartLeaf(node.index, data.Size(), uint32(data.PreTrees()))
-		high = getEndLeaf(node.index, uint32(data.PreTrees())) + 1
+	start, count := node.leafRange()
+	low, high := start, start+count
+	if iter.start != nil {
+		_, offset := node.Get(iter.start)
+		low = start + offset
 	}
-
-	if iter.start != nil && bytes.Compare(snapshot.LeafKey(low), iter.start) < 0 {
-		low += uint32(sort.Search(int(high-low), func(i int) bool {
-			return bytes.Compare(snapshot.LeafKey(low+uint32(i)), iter.start) >= 0
-		}))
+	if iter.end != nil {
+		_, offset := node.Get(iter.end)
+		high = start + offset
 	}
-	if iter.end != nil && low < high && bytes.Compare(snapshot.LeafKey(high-1), iter.end) >= 0 {
-		high = low + uint32(sort.Search(int(high-low), func(i int) bool {
-			return bytes.Compare(snapshot.LeafKey(low+uint32(i)), iter.end) >= 0
-		}))
-	}
-
-	iter.leafSnapshot, iter.leafLow, iter.leafHigh = snapshot, low, high
+	iter.leafSnapshot, iter.leafLow, iter.leafHigh = node.snapshot, low, high
 }
 
 // nextLeaf emits the next leaf of the active persisted range, which must be non-empty.

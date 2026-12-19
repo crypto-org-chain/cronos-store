@@ -7,7 +7,6 @@ import (
 )
 
 func BenchmarkIteratorRepeatedKeyAccess(b *testing.B) {
-	tmpDir := b.TempDir()
 	tree := New(0)
 	for _, changes := range ChangeSets[:6] {
 		tree.ApplyChangeSet(changes)
@@ -15,15 +14,7 @@ func BenchmarkIteratorRepeatedKeyAccess(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	if err := tree.WriteSnapshot(tmpDir); err != nil {
-		b.Fatal(err)
-	}
-
-	snapshot, err := OpenSnapshot(tmpDir)
-	if err != nil {
-		b.Fatal(err)
-	}
-	ptree := NewFromSnapshot(snapshot, false, 0)
+	ptree := NewFromSnapshot(openTestSnapshot(b, tree), false, 0)
 	b.Cleanup(func() { ptree.Close() })
 
 	b.ResetTimer()
@@ -50,10 +41,7 @@ func BenchmarkIterator(b *testing.B) {
 	_, _, err := tree.SaveVersion(true)
 	require.NoError(b, err)
 
-	snapshotDir := b.TempDir()
-	require.NoError(b, tree.WriteSnapshot(snapshotDir))
-	snapshot, err := OpenSnapshot(snapshotDir)
-	require.NoError(b, err)
+	snapshot := openTestSnapshot(b, tree)
 	defer snapshot.Close()
 
 	diskTree := NewFromSnapshot(snapshot, true, 0)

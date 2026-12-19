@@ -165,16 +165,7 @@ func (node PersistedNode) Mutate(version, _ uint32) *MemNode {
 }
 
 func (node PersistedNode) Get(key []byte) ([]byte, uint32) {
-	var start, count uint32
-	if node.isLeaf {
-		start = node.index
-		count = 1
-	} else {
-		data := node.branchNode()
-		preTrees := uint32(data.PreTrees())
-		count = data.Size()
-		start = getStartLeaf(node.index, count, preTrees)
-	}
+	start, count := node.leafRange()
 
 	// binary search in the leaf node array
 	i := uint32(sort.Search(int(count), func(i int) bool {
@@ -194,6 +185,16 @@ func (node PersistedNode) Get(key []byte) ([]byte, uint32) {
 	}
 
 	return value, i
+}
+
+// leafRange returns the first leaf index and the leaf count of the subtree.
+func (node PersistedNode) leafRange() (start, count uint32) {
+	if node.isLeaf {
+		return node.index, 1
+	}
+	data := node.branchNode()
+	count = data.Size()
+	return getStartLeaf(node.index, count, uint32(data.PreTrees())), count
 }
 
 func (node PersistedNode) GetByIndex(leafIndex uint32) ([]byte, []byte) {

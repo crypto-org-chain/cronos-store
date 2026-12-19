@@ -45,18 +45,13 @@ func TestIteratorRange(t *testing.T) {
 }
 
 func TestIteratorZeroCopyDisabledClonesPerPosition(t *testing.T) {
-	tmpDir := t.TempDir()
 	tree := New(0)
 	for _, changes := range ChangeSets[:6] {
 		tree.ApplyChangeSet(changes)
 		_, _, err := tree.SaveVersion(true)
 		require.NoError(t, err)
 	}
-	require.NoError(t, tree.WriteSnapshot(tmpDir))
-
-	snapshot, err := OpenSnapshot(tmpDir)
-	require.NoError(t, err)
-	ptree := NewFromSnapshot(snapshot, false, 0)
+	ptree := NewFromSnapshot(openTestSnapshot(t, tree), false, 0)
 
 	iter := ptree.Iterator(nil, nil, true)
 	require.True(t, iter.Valid())
@@ -125,10 +120,7 @@ func (s *IteratorRangeSuite) SetupSuite() {
 		}
 		_, _, err := tree.SaveVersion(true)
 		s.Require().NoError(err)
-		dir := s.T().TempDir()
-		s.Require().NoError(tree.WriteSnapshot(dir))
-		s.snapshots[leaves], err = OpenSnapshot(dir)
-		s.Require().NoError(err)
+		s.snapshots[leaves] = openTestSnapshot(s.T(), tree)
 	}
 }
 
@@ -205,10 +197,7 @@ func (s *IteratorRangeSuite) TestNextAfterCloseOnClosedSnapshot() {
 	}
 	_, _, err := tree.SaveVersion(true)
 	s.Require().NoError(err)
-	dir := s.T().TempDir()
-	s.Require().NoError(tree.WriteSnapshot(dir))
-	snapshot, err := OpenSnapshot(dir)
-	s.Require().NoError(err)
+	snapshot := openTestSnapshot(s.T(), tree)
 
 	iter := NewFromSnapshot(snapshot, true, 0).Iterator(nil, nil, true)
 	iter.Next()
@@ -218,4 +207,13 @@ func (s *IteratorRangeSuite) TestNextAfterCloseOnClosedSnapshot() {
 
 	s.Require().NotPanics(iter.Next)
 	s.Require().False(iter.Valid())
+}
+
+func openTestSnapshot(tb testing.TB, tree *Tree) *Snapshot {
+	tb.Helper()
+	dir := tb.TempDir()
+	require.NoError(tb, tree.WriteSnapshot(dir))
+	snapshot, err := OpenSnapshot(dir)
+	require.NoError(tb, err)
+	return snapshot
 }
