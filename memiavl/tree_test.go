@@ -301,11 +301,7 @@ func TestGetByIndex(t *testing.T) {
 	}
 
 	// test persisted tree
-	dir := t.TempDir()
-	require.NoError(t, tree.WriteSnapshot(dir))
-	snapshot, err := OpenSnapshot(dir)
-	require.NoError(t, err)
-	ptree := NewFromSnapshot(snapshot, true, 0)
+	ptree := NewFromSnapshot(openTestSnapshot(t, tree), true, 0)
 	defer ptree.Close()
 
 	for i, pair := range changes.Pairs {

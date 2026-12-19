@@ -108,11 +108,7 @@ func BenchmarkRandomGet(b *testing.B) {
 		tree.set(item.key, item.value)
 	}
 
-	snapshotDir := b.TempDir()
-	err := tree.WriteSnapshot(snapshotDir)
-	require.NoError(b, err)
-	snapshot, err := OpenSnapshot(snapshotDir)
-	require.NoError(b, err)
+	snapshot := openTestSnapshot(b, tree)
 	defer snapshot.Close()
 
 	b.Run("memiavl", func(b *testing.B) {

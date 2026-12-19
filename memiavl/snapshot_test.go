@@ -193,3 +193,12 @@ func testSnapshotRoundTrip(t *testing.T, db *DB) {
 	_, err = db2.Commit()
 	require.NoError(t, err)
 }
+
+func openTestSnapshot(tb testing.TB, tree *Tree) *Snapshot {
+	tb.Helper()
+	dir := tb.TempDir()
+	require.NoError(tb, tree.WriteSnapshot(dir))
+	snapshot, err := OpenSnapshot(dir)
+	require.NoError(tb, err)
+	return snapshot
+}

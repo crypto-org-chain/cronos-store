@@ -164,6 +164,7 @@ func (node PersistedNode) Mutate(version, _ uint32) *MemNode {
 	}
 }
 
+// Get returns the value of key, or nil if absent, and the offset of the first leaf >= key, in [0, leaf count].
 func (node PersistedNode) Get(key []byte) ([]byte, uint32) {
 	start, count := node.leafRange()
 

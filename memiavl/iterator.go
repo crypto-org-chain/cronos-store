@@ -137,11 +137,12 @@ func (iter *Iterator) Next() {
 func (iter *Iterator) setLeafRange(node PersistedNode) {
 	start, count := node.leafRange()
 	low, high := start, start+count
-	if iter.start != nil {
+	// Compare the edge leaves first so subtrees fully inside the range skip the binary search.
+	if iter.start != nil && bytes.Compare(node.snapshot.LeafKey(low), iter.start) < 0 {
 		_, offset := node.Get(iter.start)
 		low = start + offset
 	}
-	if iter.end != nil {
+	if iter.end != nil && bytes.Compare(node.snapshot.LeafKey(high-1), iter.end) >= 0 {
 		_, offset := node.Get(iter.end)
 		high = start + offset
 	}

@@ -208,12 +208,3 @@ func (s *IteratorRangeSuite) TestNextAfterCloseOnClosedSnapshot() {
 	s.Require().NotPanics(iter.Next)
 	s.Require().False(iter.Valid())
 }
-
-func openTestSnapshot(tb testing.TB, tree *Tree) *Snapshot {
-	tb.Helper()
-	dir := tb.TempDir()
-	require.NoError(tb, tree.WriteSnapshot(dir))
-	snapshot, err := OpenSnapshot(dir)
-	require.NoError(tb, err)
-	return snapshot
-}
