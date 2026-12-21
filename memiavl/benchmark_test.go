@@ -2,7 +2,6 @@ package memiavl
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"math/rand"
@@ -45,21 +44,6 @@ func BenchmarkHashNodeInner(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = HashNode(inner)
-	}
-}
-
-// BenchmarkHashNodeNoPool is the baseline: sha256.New() without pooling.
-// Used to quantify the allocation savings of the pool approach.
-func BenchmarkHashNodeNoPool(b *testing.B) {
-	node := newLeafNode([]byte("benchmark-key-0001"), []byte("benchmark-value-0001"), 1)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		h := sha256.New()
-		if err := writeHashBytes(node, h); err != nil {
-			b.Fatal(err)
-		}
-		_ = h.Sum(nil)
 	}
 }
 

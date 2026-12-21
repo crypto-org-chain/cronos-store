@@ -197,6 +197,30 @@ func TestRootHashes(t *testing.T) {
 	}
 }
 
+func TestRootHashMatchesIAVLForLongKeys(t *testing.T) {
+	// lengths straddle the 256-byte hash scratch buffer so the preimage spills to the heap.
+	for _, keyLen := range []int{1, 200, 255, 256, 300, 4096} {
+		t.Run(fmt.Sprintf("key%d", keyLen), func(t *testing.T) {
+			var changes ChangeSet
+			for i := 0; i < 5; i++ {
+				key := bytes.Repeat([]byte{byte('a' + i)}, keyLen)
+				changes.Pairs = append(changes.Pairs, &KVPair{Key: key, Value: bytes.Repeat([]byte{'v'}, keyLen)})
+			}
+
+			refTree := iavl.NewMutableTree(wrapper.NewDBWrapper(db.NewMemDB()), 0, true, log.NewNopLogger())
+			require.NoError(t, applyChangeSetRef(refTree, changes))
+			refHash, _, err := refTree.SaveVersion()
+			require.NoError(t, err)
+
+			tree := New(0)
+			tree.ApplyChangeSet(changes)
+			hash, _, err := tree.SaveVersion(true)
+			require.NoError(t, err)
+			require.Equal(t, refHash, hash)
+		})
+	}
+}
+
 func TestRootHashesInitialVersion(t *testing.T) {
 	tree := NewWithInitialVersion(uint32(IAVLInitialVersion), 0)
 

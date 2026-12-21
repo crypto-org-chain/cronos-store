@@ -72,20 +72,16 @@ func (node *MemNode) Mutate(version, cowVersion uint32) *MemNode {
 	return n
 }
 
-// SafeHash copies the hash, since an in-place Mutate and rehash overwrites the bytes Hash returns.
 func (node *MemNode) SafeHash() []byte {
 	return bytes.Clone(node.Hash())
 }
 
-// Hash Computes the hash of the node without computing its descendants. Must be
-// called on nodes which have descendant node hashes already computed.
-// The result aliases the node and is valid until the node is rehashed.
 func (node *MemNode) Hash() []byte {
 	if node == nil {
 		return nil
 	}
 	if !node.hashed {
-		hashNodeInto(node, node.hash[:0])
+		hashNodeInto(node, &node.hash)
 		node.hashed = true
 	}
 	return node.hash[:]
@@ -202,8 +198,7 @@ func (node *MemNode) GetByIndex(index uint32) ([]byte, []byte) {
 	return right.GetByIndex(index - leftSize)
 }
 
-// EncodeBytes writes a varint length-prefixed byte slice to the writer,
-// it's used for hash computation, must be compactible with the official IAVL implementation.
+// EncodeBytes writes a varint length-prefixed byte slice, matching the official IAVL encoding.
 func EncodeBytes(w io.Writer, bz []byte) error {
 	var buf [binary.MaxVarintLen64]byte
 	n := binary.PutUvarint(buf[:], uint64(len(bz)))
