@@ -83,10 +83,16 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			expErrMsg: errMsgInvalidVersionRange,
 		},
 		{
-			name:      "negative start version",
-			malleate:  populate,
+			name:      "negative start version is rejected before opening the db",
+			malleate:  func(string) {},
 			args:      []string{"--" + flagStartVersion, "-1"},
-			expErrMsg: "invalid start version",
+			expErrMsg: "invalid start version: -1",
+		},
+		{
+			name:      "negative end version is rejected before opening the db",
+			malleate:  func(string) {},
+			args:      []string{"--" + flagEndVersion, "-1"},
+			expErrMsg: "invalid end version: -1",
 		},
 		{
 			name:      "missing db is not created",

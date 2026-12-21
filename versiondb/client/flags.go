@@ -1,10 +1,6 @@
 package client
 
-import (
-	"fmt"
-
-	"github.com/spf13/cobra"
-)
+import "github.com/spf13/cobra"
 
 const (
 	IAVLV0 = iota
@@ -42,7 +38,6 @@ const (
 	dumpEndVersionUsage   = "The end version, exclusive, default to latestVersion+1"
 )
 
-// addVersionRangeFlags registers the flags getVersionRange reads.
 func addVersionRangeFlags(cmd *cobra.Command, startUsage, endUsage string) {
 	cmd.Flags().Int64(flagStartVersion, 0, startUsage)
 	cmd.Flags().Int64(flagEndVersion, 0, endUsage)
@@ -55,12 +50,6 @@ func getVersionRange(cmd *cobra.Command) (start, end int64, err error) {
 	}
 	if end, err = cmd.Flags().GetInt64(flagEndVersion); err != nil {
 		return 0, 0, err
-	}
-	if start < 0 {
-		return 0, 0, fmt.Errorf("invalid start version: %d", start)
-	}
-	if end < 0 {
-		return 0, 0, fmt.Errorf("invalid end version: %d", end)
 	}
 	return start, end, nil
 }

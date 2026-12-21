@@ -42,10 +42,6 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
-			startVersion, endVersion, err := getVersionRange(cmd)
-			if err != nil {
-				return err
-			}
 			db, err := opts.OpenReadOnlyDB(ctx.Viper.GetString(flags.FlagHome), server.GetAppDBBackend(ctx.Viper))
 			if err != nil {
 				return err
@@ -53,6 +49,10 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 
 			cacheSize := cast.ToInt(ctx.Viper.Get(server.FlagIAVLCacheSize))
 
+			startVersion, endVersion, err := getVersionRange(cmd)
+			if err != nil {
+				return err
+			}
 			chunkSize, err := cmd.Flags().GetInt(flagChunkSize)
 			if err != nil {
 				return err
@@ -180,15 +180,15 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
-			startVersion, endVersion, err := getVersionRange(cmd)
-			if err != nil {
-				return err
-			}
 			outDir := args[0]
 			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
 				return err
 			}
 
+			startVersion, endVersion, err := getVersionRange(cmd)
+			if err != nil {
+				return err
+			}
 			chunkSize, err := cmd.Flags().GetInt(flagChunkSize)
 			if err != nil {
 				return err
@@ -508,6 +508,12 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			startVersion, endVersion, err := getVersionRange(cmd)
 			if err != nil {
 				return err
+			}
+			if startVersion < 0 {
+				return fmt.Errorf("invalid start version: %d", startVersion)
+			}
+			if endVersion < 0 {
+				return fmt.Errorf("invalid end version: %d", endVersion)
 			}
 			db, cfHandle, err := tsrocksdb.OpenVersionDBForReadOnly(dir, false)
 			if err != nil {
