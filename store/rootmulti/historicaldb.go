@@ -142,7 +142,7 @@ func (c *historicalDBCache) insert(version int64, db *pinnedDB) {
 	if len(c.entries) >= c.maxSize {
 		oldest := c.entries[len(c.entries)-1]
 		c.entries = c.entries[:len(c.entries)-1]
-		oldest.db.releaseLogged(c.logger) // borrowed ones close on their last release
+		oldest.db.releaseLogged(c.logger) // if borrowed, it closes on its last release
 	}
 	c.entries = append([]historicalDBEntry{{version: version, db: db}}, c.entries...)
 }
@@ -181,9 +181,7 @@ func (c *historicalDBCache) evictLocked(drop func(historicalDBEntry) bool) error
 	kept := c.entries[:0]
 	for _, e := range c.entries {
 		if drop(e) {
-			if err := e.db.release(); err != nil {
-				errs = append(errs, fmt.Errorf("version %d: %w", e.version, err))
-			}
+			errs = append(errs, e.db.release())
 		} else {
 			kept = append(kept, e)
 		}

@@ -1211,7 +1211,7 @@ func TestPinnedDBRefMisusePanics(t *testing.T) {
 		wantRefs int64
 	}{
 		{"release past zero", func(p *pinnedDB) { _ = p.release() }, -1},
-		{"retain at zero leaves the count", func(p *pinnedDB) { p.retain(1) }, 0},
+		{"retain at zero", func(p *pinnedDB) { p.retain(1) }, 0},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
