@@ -18,8 +18,6 @@ type Node interface {
 	Right() Node
 	// Hash may alias node or snapshot memory; use SafeHash to retain it.
 	Hash() []byte
-
-	// SafeHash returns byte slice that's safe to retain
 	SafeHash() []byte
 
 	// PersistedNode clone a new node, MemNode modify in place
@@ -141,11 +139,12 @@ func appendHashPreimage(dst []byte, node Node) []byte {
 	dst = binary.AppendVarint(dst, node.Size())
 	dst = binary.AppendVarint(dst, int64(node.Version()))
 	if node.IsLeaf() {
-		// Hashing the value lets proofs omit it (ProofLeafNode.ValueHash); inner nodes write no key.
+		// Hashing the value lets proofs omit it (ProofLeafNode.ValueHash).
 		valueHash := sha256.Sum256(node.Value())
 		dst = appendLengthPrefixed(dst, node.Key())
 		return appendLengthPrefixed(dst, valueHash[:])
 	}
+	// inner nodes write no key
 	dst = appendLengthPrefixed(dst, node.Left().Hash())
 	return appendLengthPrefixed(dst, node.Right().Hash())
 }
