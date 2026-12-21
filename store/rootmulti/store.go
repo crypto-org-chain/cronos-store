@@ -47,22 +47,21 @@ type historicalDBCache struct {
 	loading map[int64]*historicalDBLoad
 	closed  bool
 	loadSem chan struct{} // bounds concurrent slow-path loads to maxSize
-	// bumped when the directory is replaced, so an in-flight load can't cache a
-	// DB mapped over the old files.
-	generation uint64
 }
 
 // historicalDBLoad is an in-flight load that concurrent misses for the same
 // version wait on instead of each loading their own copy.
 type historicalDBLoad struct {
-	done       chan struct{}
-	generation uint64
-	waiters    int // borrowers joining the loader; each gets a ref on success
-	entry      *historicalDBEntry
-	err        error
+	done    chan struct{}
+	waiters int // borrowers joining the loader; each gets a ref on success
+	entry   *historicalDBEntry
+	err     error
 }
 
-var errHistoricalDBCacheClosed = stderrors.New("historicalDBCache: cache is closed")
+var (
+	errHistoricalDBCacheClosed = stderrors.New("historicalDBCache: cache is closed")
+	errHistoricalDBLoadAborted = stderrors.New("historicalDBCache: load did not complete")
+)
 
 func newHistoricalDBCache(maxSize int) *historicalDBCache {
 	if maxSize <= 0 {
@@ -92,7 +91,7 @@ func (c *historicalDBCache) lookup(version int64) *historicalDBEntry {
 
 // borrow returns the cached entry for version, loading it via load() if it is
 // not already cached. Concurrent misses for one version share a single load.
-// The caller MUST call release() when done.
+// The caller MUST call release() when done. load must return a non-nil DB when err is nil.
 func (c *historicalDBCache) borrow(version int64, load func() (*memiavl.DB, error)) (*historicalDBEntry, error) {
 	c.mu.Lock()
 	if c.closed {
@@ -109,7 +108,7 @@ func (c *historicalDBCache) borrow(version int64, load func() (*memiavl.DB, erro
 		<-call.done
 		return call.entry, call.err
 	}
-	call := &historicalDBLoad{done: make(chan struct{}), generation: c.generation}
+	call := &historicalDBLoad{done: make(chan struct{})}
 	c.loading[version] = call
 	c.mu.Unlock()
 
@@ -121,22 +120,22 @@ func (c *historicalDBCache) borrow(version int64, load func() (*memiavl.DB, erro
 // publishes the result to every waiter even if load panics.
 func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load func() (*memiavl.DB, error)) {
 	var db *memiavl.DB
+	call.err = errHistoricalDBLoadAborted // kept if load panics
 	defer func() {
 		c.mu.Lock()
 		// Removing the load and inserting the entry under one lock means later
 		// borrowers either joined call (counted in waiters) or will find the entry.
-		if c.loading[version] == call {
+		current := c.loading[version] == call // only invalidate removes another call's entry
+		if current {
 			delete(c.loading, version)
 		}
 		refs := 1 + call.waiters
 		switch {
 		case call.err != nil:
-		case db == nil: // load panicked
-			call.err = fmt.Errorf("historicalDBCache: loading version %d did not complete", version)
 		case c.closed:
 			call.err = errHistoricalDBCacheClosed
-		case c.generation != call.generation:
-			// directory replaced mid-load: this DB may map unlinked files, so only its waiters get it.
+		case !current:
+			// invalidated mid-load: this DB may map unlinked files, so only its waiters get it.
 			call.entry = &historicalDBEntry{version: version, db: db, refs: refs, evicted: true}
 		default:
 			call.entry = c.insert(version, db, refs)
@@ -204,7 +203,6 @@ func (c *historicalDBCache) close() error {
 func (c *historicalDBCache) invalidate() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.generation++
 	clear(c.loading) // later borrowers start a fresh load instead of joining one over the old files
 	return c.evictAllLocked()
 }
