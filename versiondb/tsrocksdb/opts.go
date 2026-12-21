@@ -1,7 +1,6 @@
 package tsrocksdb
 
 import (
-	"encoding/binary"
 	"runtime"
 	"slices"
 
@@ -61,15 +60,6 @@ func NewVersionDBOpts(sstFileWriter bool) *grocksdb.Options {
 	return opts
 }
 
-// OpenVersionDB opens versiondb, the default column family is used for metadata,
-// actually key-value pairs are stored on another column family named with "versiondb",
-// which has user-defined timestamp enabled.
-// The options the db is opened with stay allocated for the life of the process; use NewStore to free them on Close.
-func OpenVersionDB(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
-	s, err := NewStore(dir)
-	return s.db, s.cfHandle, err
-}
-
 func newDefaultDBOpts() *grocksdb.Options {
 	opts := grocksdb.NewDefaultOptions()
 	opts.SetCreateIfMissing(true)
@@ -86,26 +76,6 @@ func compactionDBOpts(rateBytesPerSec int64) *grocksdb.Options {
 		opts.SetRateLimiter(grocksdb.NewGenericRateLimiter(rateBytesPerSec, 100_000, 10, grocksdb.RateLimiterModeWritesOnly, false))
 	}
 	return opts
-}
-
-// OpenVersionDBForReadOnly open versiondb in readonly mode.
-// The options the db is opened with stay allocated for the life of the process; use NewReadOnlyStore to free them on Close.
-func OpenVersionDBForReadOnly(dir string, errorIfWalFileExists bool) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
-	s, err := NewReadOnlyStore(dir, errorIfWalFileExists)
-	return s.db, s.cfHandle, err
-}
-
-// OpenVersionDBAndTrimHistory opens versiondb similar to `OpenVersionDB`,
-// but it also trim the versions newer than target one, can be used for rollback.
-// The options the db is opened with stay allocated for the life of the process; no Store variant frees them.
-func OpenVersionDBAndTrimHistory(dir string, version int64) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
-	var ts [TimestampSize]byte
-	binary.LittleEndian.PutUint64(ts[:], uint64(version))
-
-	s, err := openStore(dir, newDefaultDBOpts(), func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
-		return grocksdb.OpenDbAndTrimHistory(opts, dir, cfNames, cfOpts, ts[:])
-	})
-	return s.db, s.cfHandle, err
 }
 
 // SSTFileWriter frees the options it was created with after the writer, which keeps a raw pointer to their comparator.
