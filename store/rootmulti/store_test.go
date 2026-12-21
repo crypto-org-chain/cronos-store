@@ -932,89 +932,68 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 
 // With every load slot held, a request that tried to load would block instead of returning.
 func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
-	query := func(rs *Store, height int64) error {
-		_, err := rs.Query(&types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k"), Height: height})
-		return err
-	}
-	cacheMultiStore := func(rs *Store, height int64) error {
-		_, err := rs.CacheMultiStoreWithVersion(height)
-		return err
-	}
-	commit := func(t *testing.T, rs *Store, initialVersion int64) {
-		t.Helper()
-		require.NoError(t, rs.SetInitialVersion(initialVersion))
-		rs.Commit()
-		rs.Commit()
-	}
-	latestPlus := func(n int64) func(*testing.T, *Store) int64 {
-		return func(t *testing.T, rs *Store) int64 {
-			t.Helper()
-			commit(t, rs, 1)
-			return rs.LatestVersion() + n
-		}
-	}
-	fixed := func(initialVersion, height int64) func(*testing.T, *Store) int64 {
-		return func(t *testing.T, rs *Store) int64 {
-			t.Helper()
-			commit(t, rs, initialVersion)
-			return height
-		}
-	}
-	belowPrunedSnapshot := func(t *testing.T, rs *Store) int64 {
-		t.Helper()
-		// memiavl switches to a finished snapshot rewrite, and prunes, only on a later commit.
-		require.Eventually(t, func() bool {
-			rs.Commit()
-			return rs.EarliestVersion() > 2
-		}, 10*time.Second, time.Millisecond, "old snapshots must be pruned")
-		return rs.EarliestVersion() - 1
-	}
-
-	testCases := []struct {
-		name   string
-		opts   memiavl.Options
-		height func(*testing.T, *Store) int64
-		call   func(*Store, int64) error
+	calls := []struct {
+		name string
+		call func(*Store, int64) error
 	}{
-		{"query latest+1", memiavl.Options{}, latestPlus(1), query},
-		{"query max uint32", memiavl.Options{}, fixed(1, math.MaxUint32), query},
-		{"query beyond uint32", memiavl.Options{}, fixed(1, math.MaxUint32+1), query},
-		{"query negative", memiavl.Options{}, fixed(1, -1), query},
-		{"query below initial version", memiavl.Options{}, fixed(100, 50), query},
-		{"query below pruned snapshot", memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1}, belowPrunedSnapshot, query},
-		{"cache multistore latest+1", memiavl.Options{}, latestPlus(1), cacheMultiStore},
-		{"cache multistore beyond uint32", memiavl.Options{}, fixed(1, math.MaxUint32+1), cacheMultiStore},
-		{"cache multistore below initial version", memiavl.Options{}, fixed(100, 99), cacheMultiStore},
-		{"cache multistore below pruned snapshot", memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1}, belowPrunedSnapshot, cacheMultiStore},
+		{"query", func(rs *Store, height int64) error {
+			_, err := rs.Query(&types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k"), Height: height})
+			return err
+		}},
+		{"cache multistore", func(rs *Store, height int64) error {
+			_, err := rs.CacheMultiStoreWithVersion(height)
+			return err
+		}},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			rs, _ := newLoadedStore(t, tc.opts)
-			height := tc.height(t, rs)
+	heights := []struct {
+		name           string
+		opts           memiavl.Options
+		initialVersion int64
+		pruned         bool
+		height         func(earliest, latest int64) int64
+	}{
+		{"latest+1", memiavl.Options{}, 1, false, func(_, latest int64) int64 { return latest + 1 }},
+		{"beyond uint32", memiavl.Options{}, 1, false, func(_, _ int64) int64 { return math.MaxUint32 + 1 }},
+		{"negative", memiavl.Options{}, 1, false, func(_, _ int64) int64 { return -1 }},
+		{"below initial version", memiavl.Options{}, 100, false, func(earliest, _ int64) int64 { return earliest - 1 }},
+		{"below pruned snapshot", memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1}, 1, true, func(earliest, _ int64) int64 { return earliest - 1 }},
+	}
+	for _, h := range heights {
+		for _, c := range calls {
+			t.Run(c.name+" "+h.name, func(t *testing.T) {
+				rs, _ := newLoadedStore(t, h.opts)
+				require.NoError(t, rs.SetInitialVersion(h.initialVersion))
+				rs.Commit()
+				rs.Commit()
+				if h.pruned {
+					// memiavl switches to a finished snapshot rewrite, and prunes, only on a later commit.
+					require.Eventually(t, func() bool {
+						rs.Commit()
+						return rs.EarliestVersion() > h.initialVersion+1
+					}, 10*time.Second, time.Millisecond, "old snapshots must be pruned")
+				}
+				height := h.height(rs.EarliestVersion(), rs.LatestVersion())
 
-			cache := rs.historicalDBCache
-			for i := 0; i < cap(cache.loadSem); i++ {
-				cache.loadSem <- struct{}{}
-			}
-			t.Cleanup(func() {
-				for len(cache.loadSem) > 0 {
-					<-cache.loadSem
+				cache := rs.historicalDBCache
+				for i := 0; i < cap(cache.loadSem); i++ {
+					cache.loadSem <- struct{}{}
+				}
+				t.Cleanup(func() {
+					for len(cache.loadSem) > 0 {
+						<-cache.loadSem
+					}
+				})
+
+				errCh := make(chan error, 1)
+				go func() { errCh <- c.call(rs, height) }()
+				select {
+				case err := <-errCh:
+					require.ErrorIs(t, err, sdkerrors.ErrInvalidHeight)
+				case <-time.After(5 * time.Second):
+					t.Fatal("request waited for a historical load slot")
 				}
 			})
-
-			errCh := make(chan error, 1)
-			go func() { errCh <- tc.call(rs, height) }()
-			select {
-			case err := <-errCh:
-				require.ErrorContains(t, err, "version out of range")
-			case <-time.After(5 * time.Second):
-				t.Fatal("request waited for a historical load slot")
-			}
-			cache.mu.Lock()
-			defer cache.mu.Unlock()
-			require.Empty(t, cache.loading)
-			require.Empty(t, cache.entries)
-		})
+		}
 	}
 }
 

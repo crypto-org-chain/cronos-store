@@ -586,25 +586,21 @@ func (rs *Store) borrowHistoricalDB(version int64) (*historicalDBEntry, error) {
 // acquireForVersion returns the published snapshot, with a reference to release, when
 // version is 0 or its height, a nil snapshot for an older retained height, which callers
 // load from disk, and an error for any other height. mounted is the snapshot's stores.
-func (rs *Store) acquireForVersion(version int64) (snap *querySnapshot, mounted map[types.StoreKey]types.CommitStore, err error) {
-	snap = rs.acquireQuerySnapshot()
+func (rs *Store) acquireForVersion(version int64) (*querySnapshot, map[types.StoreKey]types.CommitStore, error) {
+	snap := rs.acquireQuerySnapshot()
 	if snap == nil {
 		return nil, nil, errors.Wrap(sdkerrors.ErrInvalidRequest, "store is not loaded")
 	}
-	if version == 0 || version == snap.lastCommitInfo.Version {
+	latest := snap.lastCommitInfo.Version
+	if version == 0 || version == latest {
 		return snap, snap.stores, nil
 	}
-	mounted, latest := snap.stores, snap.lastCommitInfo.Version
-	// on error earliest is 0, leaving pruned heights to fail in the load.
-	earliest, err := snap.db.EarliestVersion()
-	if err != nil {
-		rs.logger.Error("failed to get earliest version", "err", err)
-	}
+	mounted, earliest := snap.stores, rs.earliestVersion(snap.db)
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
 	rs.releaseQuerySnapshot(snap)
 	// a load can't serve these heights, but would hold a loadSem slot through a full load attempt.
 	if version < earliest || version > latest {
-		return nil, nil, fmt.Errorf("version out of range: %d; available heights are %d to %d", version, earliest, latest)
+		return nil, nil, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d is outside the retained range %d..%d", version, earliest, latest)
 	}
 	return nil, mounted, nil
 }
@@ -658,7 +654,11 @@ func (rs *Store) EarliestVersion() int64 {
 		return 0
 	}
 	defer rs.releaseQuerySnapshot(snap)
-	db := snap.db
+	return rs.earliestVersion(snap.db)
+}
+
+// earliestVersion is 0 when it can't be read, so a pruned height falls through to a load that rejects it.
+func (rs *Store) earliestVersion(db *memiavl.DB) int64 {
 	// memiavl prunes WAL entries up to the earliest retained snapshot, so the
 	// earliest queryable version is the version of that snapshot.
 	v, err := db.EarliestVersion()
