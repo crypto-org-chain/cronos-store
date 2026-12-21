@@ -13,7 +13,7 @@ import (
 	"github.com/tidwall/btree"
 )
 
-// BenchmarkHashNodeLeaf measures HashNode on a leaf node (pool path).
+// BenchmarkHashNodeLeaf measures HashNode on a leaf node.
 func BenchmarkHashNodeLeaf(b *testing.B) {
 	node := newLeafNode([]byte("benchmark-key-0001"), []byte("benchmark-value-0001"), 1)
 	b.ReportAllocs()

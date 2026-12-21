@@ -198,8 +198,8 @@ func TestRootHashes(t *testing.T) {
 }
 
 func TestRootHashMatchesIAVLForLongKeys(t *testing.T) {
-	// lengths straddle the 256-byte hash scratch buffer so the preimage spills to the heap.
-	for _, keyLen := range []int{1, 200, 255, 256, 300, 4096} {
+	// a leaf preimage outgrows the 256-byte hash scratch buffer from key length 219.
+	for _, keyLen := range []int{1, 218, 219, 300, 4096} {
 		t.Run(fmt.Sprintf("key%d", keyLen), func(t *testing.T) {
 			var changes ChangeSet
 			for i := 0; i < 5; i++ {
