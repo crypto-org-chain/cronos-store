@@ -47,6 +47,7 @@ type Store struct {
 	skipVersionZero bool
 }
 
+// NewStore opens versiondb; Close frees the options it opened with.
 func NewStore(dir string) (Store, error) {
 	return openStore(dir, newDefaultDBOpts(), grocksdb.OpenDbColumnFamilies)
 }

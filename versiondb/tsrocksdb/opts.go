@@ -142,7 +142,6 @@ func NewSSTFileWriter(opts *grocksdb.Options) *SSTFileWriter {
 	return &SSTFileWriter{grocksdb.NewSSTFileWriter(envOpts, opts), envOpts, opts}
 }
 
-// Destroy frees the writer, then its options.
 func (w *SSTFileWriter) Destroy() {
 	w.SSTFileWriter.Destroy()
 	w.opts.Destroy()

@@ -2,6 +2,7 @@ package tsrocksdb
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -121,18 +122,45 @@ func (s *OptsSuite) TestStoreKeepsOpenOptionsUntilClose() {
 
 			store, err = tc.reopen(dir)
 			s.Require().NoError(err)
+			defer store.Close()
 			version := int64(2)
 			value, err := store.GetAtVersion(testStoreKey, key, &version)
 			s.Require().NoError(err)
 			s.Require().Equal([]byte{2}, value)
 			it, err := store.ReverseIteratorAtVersion(testStoreKey, nil, nil, nil)
 			s.Require().NoError(err)
+			defer it.Close()
 			s.Require().True(it.Valid())
 			s.Require().Equal([]byte{3}, it.Value())
-			s.Require().NoError(it.Close())
+		})
+	}
+}
 
-			s.Require().NoError(store.Close())
-			s.requireFreed(store.opts...)
+func (s *OptsSuite) TestOpenStoreFreesOptions() {
+	testCases := []struct {
+		name    string
+		open    openFunc
+		wantErr bool
+	}{
+		{"freed on Close", grocksdb.OpenDbColumnFamilies, false},
+		{"freed when open fails", func(*grocksdb.Options, string, []string, []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
+			return nil, nil, errors.New("open failed")
+		}, true},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			var passed []*grocksdb.Options
+			store, err := openStore(s.T().TempDir(), newDefaultDBOpts(), func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
+				passed = append([]*grocksdb.Options{opts}, cfOpts...)
+				return tc.open(opts, dir, cfNames, cfOpts)
+			})
+			if tc.wantErr {
+				s.Require().Error(err)
+			} else {
+				s.Require().NoError(err)
+				s.Require().NoError(store.Close())
+			}
+			s.requireFreed(passed...)
 		})
 	}
 }
