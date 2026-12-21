@@ -51,6 +51,12 @@ func (s *ComparatorSuite) TestVersionDBOptsOwnNativeComparator() {
 	}
 }
 
+// Renaming breaks opening existing databases and the ldb/sst_dump tools.
+func (s *ComparatorSuite) TestComparatorName() {
+	s.Require().Equal("leveldb.BytewiseComparator.u64ts", tsComparatorName)
+	s.Require().Equal(tsComparatorName, CreateTSComparator().Name())
+}
+
 func (s *ComparatorSuite) TestCompareTS() {
 	testCases := []struct {
 		name     string

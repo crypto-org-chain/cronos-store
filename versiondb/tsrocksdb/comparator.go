@@ -14,12 +14,14 @@ extern rocksdb_comparator_t* rocksdb_comparator_with_ts_create(
     const char* (*name)(void*), size_t timestamp_size);
 
 #define VDB_TS_SIZE 8
+#define VDB_NAME "leveldb.BytewiseComparator.u64ts"
 
 static int vdb_compare_without_ts(void* state, const char* a, size_t alen, unsigned char a_has_ts,
                                   const char* b, size_t blen, unsigned char b_has_ts) {
   if (a_has_ts) alen -= VDB_TS_SIZE;
   if (b_has_ts) blen -= VDB_TS_SIZE;
-  int r = memcmp(a, b, alen < blen ? alen : blen);
+  size_t n = alen < blen ? alen : blen;
+  int r = n ? memcmp(a, b, n) : 0;  // memcmp with a NULL pointer is undefined even for length 0
   if (r != 0) return r;
   return alen < blen ? -1 : (alen > blen ? 1 : 0);
 }
@@ -51,7 +53,7 @@ static long vdb_live_count(void) { return __atomic_load_n(&vdb_live, __ATOMIC_RE
 
 static void vdb_destroy(void* state) { __atomic_sub_fetch(&vdb_live, 1, __ATOMIC_RELAXED); }
 
-static const char* vdb_name(void* state) { return "leveldb.BytewiseComparator.u64ts"; }
+static const char* vdb_name(void* state) { return VDB_NAME; }
 
 static rocksdb_comparator_t* vdb_new_ts_comparator(void) {
   __atomic_add_fetch(&vdb_live, 1, __ATOMIC_RELAXED);
@@ -72,12 +74,14 @@ import (
 // Fails to compile unless the C timestamp size equals TimestampSize.
 const _ = uint(C.VDB_TS_SIZE-TimestampSize) + uint(TimestampSize-C.VDB_TS_SIZE)
 
+const tsComparatorName = C.VDB_NAME
+
 // CreateTSComparator should behavior identical with rocksdb builtin timestamp comparator.
 // we also use the same builtin comparator name so the builtin tools `ldb`/`sst_dump` can work with the database.
 // It is also the reference the native comparator is tested against, so the two must change together.
 func CreateTSComparator() *grocksdb.Comparator {
 	return grocksdb.NewComparatorWithTimestamp(
-		"leveldb.BytewiseComparator.u64ts", TimestampSize, compare, compareTS, compareWithoutTS,
+		tsComparatorName, TimestampSize, compare, compareTS, compareWithoutTS,
 	)
 }
 
