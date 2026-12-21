@@ -3,6 +3,7 @@ package memiavl
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strconv"
 	"testing"
 
@@ -313,6 +314,34 @@ func TestGetByIndex(t *testing.T) {
 		require.Equal(t, pair.Key, k)
 		require.Equal(t, pair.Value, v)
 	}
+}
+
+func TestGetByIndexOutOfRange(t *testing.T) {
+	changes := ChangeSet{}
+	for i := 0; i < 100; i++ {
+		changes.Pairs = append(changes.Pairs, &KVPair{Key: []byte(fmt.Sprintf("k%04d", i)), Value: []byte(strconv.Itoa(i))})
+	}
+	tree := New(0)
+	tree.ApplyChangeSet(changes)
+	_, _, err := tree.SaveVersion(true)
+	require.NoError(t, err)
+
+	ptree := NewFromSnapshot(openTestSnapshot(t, tree), true, 0)
+	defer ptree.Close()
+	// deleting from the left gives an in-memory root whose persisted right child starts past the new left size
+	removals := ChangeSet{}
+	for i := 0; i < 10; i++ {
+		removals.Pairs = append(removals.Pairs, &KVPair{Key: []byte(fmt.Sprintf("k%04d", i)), Delete: true})
+	}
+	ptree.ApplyChangeSet(removals)
+
+	for _, index := range []int64{-1, -90, 90, 91, math.MaxUint32} {
+		k, v := ptree.GetByIndex(index)
+		require.Nil(t, k, "index %d", index)
+		require.Nil(t, v, "index %d", index)
+	}
+	k, _ := ptree.GetByIndex(89)
+	require.Equal(t, []byte("k0099"), k)
 }
 
 func TestNewCacheRespectsSize(t *testing.T) {

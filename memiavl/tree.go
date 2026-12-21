@@ -328,7 +328,7 @@ func (t *Tree) GetWithIndex(key []byte) (int64, []byte) {
 }
 
 func (t *Tree) GetByIndex(index int64) ([]byte, []byte) {
-	if index > math.MaxUint32 {
+	if index < 0 || index > math.MaxUint32 {
 		return nil, nil
 	}
 	if t.root == nil {

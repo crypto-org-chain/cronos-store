@@ -18,7 +18,7 @@ type Iterator struct {
 
 	stack []Node
 
-	// a persisted subtree's leaves are contiguous and sorted, so they are walked by index instead of by descent
+	// leaves of the persisted subtree last popped, walked by index; it holds no in-memory nodes, so it drains before the stack resumes
 	leafSnapshot      *Snapshot
 	leafLow, leafHigh uint32
 }
@@ -95,7 +95,8 @@ func (iter *Iterator) Next() {
 		iter.stack = iter.stack[:len(iter.stack)-1]
 
 		if persisted, ok := node.(PersistedNode); ok {
-			iter.setLeafRange(persisted)
+			iter.leafSnapshot = persisted.snapshot
+			iter.leafLow, iter.leafHigh = persisted.leavesIn(iter.start, iter.end)
 			continue
 		}
 
@@ -132,21 +133,6 @@ func (iter *Iterator) Next() {
 	}
 
 	iter.valid = false
-}
-
-func (iter *Iterator) setLeafRange(node PersistedNode) {
-	start, count := node.leafRange()
-	low, high := start, start+count
-	// Compare the edge leaves first so subtrees fully inside the range skip the binary search.
-	if iter.start != nil && bytes.Compare(node.snapshot.LeafKey(low), iter.start) < 0 {
-		_, offset := node.Get(iter.start)
-		low = start + offset
-	}
-	if iter.end != nil && bytes.Compare(node.snapshot.LeafKey(high-1), iter.end) >= 0 {
-		_, offset := node.Get(iter.end)
-		high = start + offset
-	}
-	iter.leafSnapshot, iter.leafLow, iter.leafHigh = node.snapshot, low, high
 }
 
 // nextLeaf emits the next leaf of the active persisted range, which must be non-empty.
