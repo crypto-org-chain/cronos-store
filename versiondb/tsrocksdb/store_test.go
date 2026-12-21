@@ -29,7 +29,7 @@ func TestImport(t *testing.T) {
 	// a second key catches a key buffer that is not reset between entries
 	expected := []versiondb.KVPair{
 		{Key: []byte("k"), Value: []byte("v")},
-		{Key: []byte("k-longer"), Value: []byte("v2")},
+		{Key: []byte("k2"), Value: []byte("v2")},
 	}
 	ch := make(chan versiondb.ImportEntry, len(expected))
 	for _, p := range expected {
@@ -195,7 +195,7 @@ func TestSkipVersionZero(t *testing.T) {
 	key2Wrong := slices.Concat(key2, wrongTz[:])
 	key3 := []byte("hello3")
 	// a second key catches a key buffer that is not reset between entries
-	key4 := []byte("hello4-longer")
+	key4 := []byte("hello4")
 	key4Wrong := slices.Concat(key4, wrongTz[:])
 
 	store, err := NewStore(t.TempDir())

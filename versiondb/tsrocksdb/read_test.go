@@ -105,6 +105,24 @@ func (s *ReadSuite) TestIterator() {
 	}
 }
 
+func (s *ReadSuite) TestIteratorRejectsEmptyKey() {
+	testCases := []struct {
+		name       string
+		start, end []byte
+	}{
+		{"empty start", []byte{}, nil},
+		{"empty end", nil, []byte{}},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			_, err := s.store.IteratorAtVersion(testStoreKey, tc.start, tc.end, nil)
+			s.Require().ErrorIs(err, errKeyEmpty)
+			_, err = s.store.ReverseIteratorAtVersion(testStoreKey, tc.start, tc.end, nil)
+			s.Require().ErrorIs(err, errKeyEmpty)
+		})
+	}
+}
+
 func (s *ReadSuite) requireDomain(it versiondb.Iterator, start, end []byte) {
 	domainStart, domainEnd := it.Domain()
 	s.Require().Equal(start, domainStart)
