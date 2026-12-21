@@ -5,8 +5,8 @@ name: Dependabot
 # dependabot-update-branch environment; "Allow auto-merge" on. On master: required status checks,
 # "Require approvals: 1" and "Require approval of the most recent reviewable push", since a writer's
 # push runs no disarm and would keep the App's approval; no code-owner review, which the App can't give.
-# Updates also wait for the checks in scripts/dependabot/check.sh SCAN_CHECKS, so renaming one or
-# removing the Socket app holds every update.
+# Auto-merge also waits for the checks in scripts/dependabot/check.sh SCAN_CHECKS, so renaming one
+# or removing the Socket app fails every eligible update after the wait.
 # If a disarm job fails, disable auto-merge and dismiss the App's approval on that PR by hand.
 # No `reopened`: Dependabot reopening a PR runs on a branch tip it did not push.
 on:
@@ -254,7 +254,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
-      # Runs before the approving token is minted, so a release the scans flag never gets an approval.
+      # Runs before the approval step, so a release the scans flag is never approved.
       - name: Wait for dependency scans
         env:
           GH_TOKEN: ${{ github.token }}
