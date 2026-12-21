@@ -101,6 +101,7 @@ func (s *OptsSuite) ingest(dir string, key, value []byte) {
 	var ts [TimestampSize]byte
 	binary.LittleEndian.PutUint64(ts[:], 1)
 	sstPath := filepath.Join(s.T().TempDir(), "versiondb.sst")
+	// destroy the writer before opts: it keeps a raw pointer to the comparator opts owns
 	envOpts := grocksdb.NewDefaultEnvOptions()
 	defer envOpts.Destroy()
 	opts := NewVersionDBOpts(true)

@@ -126,6 +126,7 @@ func convertSingleStore(store, changeSetDir, sstDir string, sstFileSize uint64, 
 		return nil
 	}
 
+	// destroy the writer before opts: it keeps a raw pointer to the comparator opts owns
 	envOpts := grocksdb.NewDefaultEnvOptions()
 	defer envOpts.Destroy()
 	opts := tsrocksdb.NewVersionDBOpts(true)
