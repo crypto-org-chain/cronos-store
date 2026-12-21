@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/crypto-org-chain/cronos-store/versiondb"
@@ -120,17 +121,35 @@ func (s *OptsSuite) TestStoreKeepsOpenOptionsUntilClose() {
 
 			store, err = tc.reopen(dir)
 			s.Require().NoError(err)
-			defer store.Close()
 			version := int64(2)
 			value, err := store.GetAtVersion(testStoreKey, key, &version)
 			s.Require().NoError(err)
 			s.Require().Equal([]byte{2}, value)
 			it, err := store.ReverseIteratorAtVersion(testStoreKey, nil, nil, nil)
 			s.Require().NoError(err)
-			defer it.Close()
 			s.Require().True(it.Valid())
 			s.Require().Equal([]byte{3}, it.Value())
+			s.Require().NoError(it.Close())
+
+			s.Require().NoError(store.Close())
+			s.requireFreed(store.opts...)
 		})
+	}
+}
+
+func (s *OptsSuite) TestSSTFileWriterFreesOptionsOnDestroy() {
+	w := NewSSTFileWriter(NewVersionDBOpts(true))
+	w.Destroy()
+	s.requireFreed(w.opts)
+}
+
+// requireFreed reads grocksdb's unexported C handle, which Destroy sets to nil.
+func (s *OptsSuite) requireFreed(opts ...*grocksdb.Options) {
+	s.Require().NotEmpty(opts)
+	for _, o := range opts {
+		c := reflect.ValueOf(o).Elem().FieldByName("c")
+		s.Require().True(c.IsValid(), "grocksdb Options has no c field, update requireFreed")
+		s.Require().True(c.IsNil(), "options not freed")
 	}
 }
 
