@@ -537,9 +537,8 @@ func TestHistoricalDBCacheReuse(t *testing.T) {
 		entries[i] = entry
 	}
 
-	// All borrows should return the same entry with refs accumulated.
 	for i := 1; i < borrowTimes; i++ {
-		require.Equal(t, entries[0], entries[i], "all borrows should return same entry")
+		require.Same(t, entries[0], entries[i], "all borrows should return same entry")
 	}
 
 	// Load should have been called only once (subsequent borrows hit the cache).
@@ -581,7 +580,9 @@ func TestHistoricalDBCacheEviction(t *testing.T) {
 
 	// After loading numVersions entries into a cache of maxSize, only the most
 	// recently used maxSize entries should remain.
-	require.Equal(t, []int64{versions[3], versions[2]}, cachedVersions(smallCache), "only the newest maxSize versions stay cached")
+	newestFirst := slices.Clone(versions[numVersions-maxSize:])
+	slices.Reverse(newestFirst)
+	require.Equal(t, newestFirst, cachedVersions(smallCache), "only the newest maxSize versions stay cached")
 	for _, evicted := range entries[:numVersions-maxSize] {
 		require.Empty(t, evicted.db.Trees(), "an evicted unborrowed DB must be closed")
 	}
@@ -1286,7 +1287,7 @@ func TestQuerySnapshotFollowsZeroCopy(t *testing.T) {
 			rs.Commit()
 
 			snap := rs.acquireQuerySnapshot()
-			defer rs.releaseQuerySnapshot(snap)
+			defer snap.releaseLogged(rs.logger)
 			tree := snap.db.TreeByName(testStoreName)
 			k := []byte("k")
 			var got []byte

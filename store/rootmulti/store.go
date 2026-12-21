@@ -72,19 +72,12 @@ func newHistoricalDBCache(maxSize int, logger log.Logger) *historicalDBCache {
 	}
 }
 
-// releaseDB drops the cache's reference and logs a close error, which no caller can act on.
-func (c *historicalDBCache) releaseDB(db *pinnedDB) {
-	if err := db.release(); err != nil {
-		c.logger.Error("failed to close historical DB", "err", err)
-	}
-}
-
 // lookup moves version's entry to the front (MRU) and takes a reference on it.
 // Caller must hold c.mu.
 func (c *historicalDBCache) lookup(version int64) *pinnedDB {
 	for i, e := range c.entries {
 		if e.version == version {
-			e.db.refs.Add(1) // the cache's own reference keeps it above zero
+			e.db.retain(1)
 			copy(c.entries[1:i+1], c.entries[0:i])
 			c.entries[0] = e
 			return e.db
@@ -139,16 +132,16 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 			call.err = errHistoricalDBCacheClosed
 		case !current:
 			// invalidated mid-load: this DB may map unlinked files, so only its borrowers get it.
-			db.refs.Add(int64(call.waiters))
+			db.retain(int64(call.waiters))
 			call.db = db
 		default:
-			db.refs.Add(int64(1 + call.waiters))
+			db.retain(int64(1 + call.waiters))
 			c.insert(version, db)
 			call.db = db
 		}
 		c.mu.Unlock()
 		if call.db == nil && db != nil {
-			c.releaseDB(db)
+			db.releaseLogged(c.logger)
 		}
 		close(call.done)
 	}()
@@ -166,7 +159,7 @@ func (c *historicalDBCache) insert(version int64, db *pinnedDB) {
 	if len(c.entries) >= c.maxSize {
 		oldest := c.entries[len(c.entries)-1]
 		c.entries = c.entries[:len(c.entries)-1]
-		c.releaseDB(oldest.db) // borrowers still holding it keep it open
+		oldest.db.releaseLogged(c.logger) // borrowers still holding it keep it open
 	}
 	c.entries = append([]historicalDBEntry{{version: version, db: db}}, c.entries...)
 }
@@ -255,6 +248,11 @@ func (p *pinnedDB) tryAcquire() bool {
 	return false
 }
 
+// retain adds n references; the caller must hold one, so the count can't be at zero.
+func (p *pinnedDB) retain(n int64) {
+	p.refs.Add(n)
+}
+
 func (p *pinnedDB) release() error {
 	switch n := p.refs.Add(-1); {
 	case n < 0:
@@ -263,6 +261,13 @@ func (p *pinnedDB) release() error {
 		return p.db.Close()
 	}
 	return nil
+}
+
+// releaseLogged is release for callers that can't act on a close error.
+func (p *pinnedDB) releaseLogged(logger log.Logger) {
+	if err := p.release(); err != nil {
+		logger.Error("failed to close read-only DB", "err", err)
+	}
 }
 
 // querySnapshot is a copy-on-write view of committed state; latest-height reads
@@ -355,13 +360,7 @@ func (rs *Store) sdkCommitInfo(info *memiavl.CommitInfo) *types.CommitInfo {
 // reference on the previous one; readers still holding it keep it mapped.
 func (rs *Store) replaceQuerySnapshot(snap *querySnapshot) {
 	if old := rs.querySnapshot.Swap(snap); old != nil {
-		rs.releaseQuerySnapshot(old)
-	}
-}
-
-func (rs *Store) releaseQuerySnapshot(snap *querySnapshot) {
-	if err := snap.release(); err != nil {
-		rs.logger.Error("failed to close query snapshot", "err", err)
+		old.releaseLogged(rs.logger)
 	}
 }
 
@@ -603,7 +602,7 @@ func (rs *Store) openVersion(version int64) (versionView, error) {
 	}
 	mounted, earliest := snap.stores, rs.earliestVersion(snap.db)
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
-	rs.releaseQuerySnapshot(snap)
+	snap.releaseLogged(rs.logger)
 	// reject before borrowing so an unservable height never waits for a load slot; with earliest
 	// unreadable (0), a pruned height falls through to a load that rejects it.
 	if version < earliest || version > latest {
@@ -670,7 +669,7 @@ func (rs *Store) EarliestVersion() int64 {
 	if snap == nil {
 		return 0
 	}
-	defer rs.releaseQuerySnapshot(snap)
+	defer snap.releaseLogged(rs.logger)
 	return rs.earliestVersion(snap.db)
 }
 
@@ -1066,11 +1065,7 @@ func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err := view.release(); err != nil {
-			rs.logger.Error("failed to close the queried DB", "err", err)
-		}
-	}()
+	defer view.releaseLogged(rs.logger)
 
 	path := req.Path
 	storeName, subpath, err := parsePath(path)
@@ -1078,9 +1073,8 @@ func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 		return nil, err
 	}
 
-	// db may be a historical snapshot whose store set differs from the
-	// currently-mounted keysByName (e.g. stores deleted or renamed by a
-	// later upgrade), so the snapshot's own tree set is authoritative.
+	// a historical view's store set can differ from keysByName (a later upgrade
+	// deleted or renamed stores), so the view's own tree set is authoritative.
 	tree := view.db.TreeByName(storeName)
 	if tree == nil {
 		if _, ok := rs.keysByName[storeName]; !ok {
