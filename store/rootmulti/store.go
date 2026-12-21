@@ -459,7 +459,7 @@ func (rs *Store) Commit() types.CommitID {
 	}
 
 	info := rs.publishQuerySnapshot()
-	// memiavl prunes in the background, so a pruned DB is evicted by the first commit after pruning finishes.
+	// memiavl prunes in the background, so a pruned height's DB is evicted by the first commit after pruning finishes.
 	rs.historicalDBCache.evictBelow(rs.earliestVersion(rs.db))
 	return info.CommitID()
 }
