@@ -76,8 +76,8 @@ func newHistoricalDBCache(maxSize int, logger log.Logger) *historicalDBCache {
 	}
 }
 
-// closeDB logs the error: closes run on eviction or a last release, where no caller can act on it.
-func (c *historicalDBCache) closeDB(db *memiavl.DB) {
+// closeLogged logs instead of returning: these closes are side effects of another borrower's call, which can't act on the error.
+func (c *historicalDBCache) closeLogged(db *memiavl.DB) {
 	if err := db.Close(); err != nil {
 		c.logger.Error("failed to close historical DB", "err", err)
 	}
@@ -151,7 +151,7 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 		}
 		c.mu.Unlock()
 		if call.entry == nil && db != nil {
-			c.closeDB(db)
+			c.closeLogged(db)
 		}
 		close(call.done)
 	}()
@@ -171,7 +171,7 @@ func (c *historicalDBCache) insert(version int64, db *memiavl.DB, refs int) *his
 		c.entries = c.entries[:len(c.entries)-1]
 		oldest.evicted = true
 		if oldest.refs == 0 {
-			c.closeDB(oldest.db)
+			c.closeLogged(oldest.db)
 		}
 		// if refs > 0, release() closes it once the last borrower is done.
 	}
@@ -194,7 +194,7 @@ func (c *historicalDBCache) release(e *historicalDBEntry) {
 	}
 	e.refs--
 	if e.refs == 0 && e.evicted {
-		c.closeDB(e.db)
+		c.closeLogged(e.db)
 	}
 }
 
