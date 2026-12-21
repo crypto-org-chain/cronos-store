@@ -4,7 +4,7 @@ package tsrocksdb
 #include <stdint.h>
 #include <string.h>
 
-// Declared here instead of including rocksdb/c.h, so no rocksdb include path is needed beyond what grocksdb uses.
+// grocksdb's bundled rocksdb/c.h is not on this package's include path; must match its prototype.
 typedef struct rocksdb_comparator_t rocksdb_comparator_t;
 extern rocksdb_comparator_t* rocksdb_comparator_with_ts_create(
     void* state, void (*destructor)(void*),
@@ -33,9 +33,8 @@ static uint64_t vdb_decode_fixed64(const char* p) {
   return v;
 }
 
-// A NULL timestamp is rocksdb's "unset" lower bound, which sorts before any set timestamp.
+// RocksDB checks for an unset timestamp bound before comparing, so a and b are never NULL.
 static int vdb_compare_ts(void* state, const char* a, size_t alen, const char* b, size_t blen) {
-  if (a == NULL || b == NULL) return (a != NULL) - (b != NULL);
   uint64_t x = vdb_decode_fixed64(a), y = vdb_decode_fixed64(b);
   return x < y ? -1 : (x > y ? 1 : 0);
 }
@@ -105,7 +104,6 @@ func nativeCompareWithoutTS(a []byte, aHasTS bool, b []byte, bHasTS bool) int {
 
 func liveNativeComparators() int64 { return int64(C.vdb_live_count()) }
 
-// cBytes maps a nil slice to NULL, as grocksdb maps NULL to a nil slice for the Go comparator.
 func cBytes(b []byte) *C.char { return (*C.char)(unsafe.Pointer(unsafe.SliceData(b))) }
 
 func cBool(v bool) C.uchar {
@@ -118,9 +116,7 @@ func cBool(v bool) C.uchar {
 // compareTS compares timestamp as little endian encoded integers.
 //
 // NOTICE: the behavior must be identical to rocksdb builtin comparator "leveldb.BytewiseComparator.u64ts".
-// nil slice means "unset timestamp" (nullptr in C++): unset < any-set, matching the builtin behavior.
-// RocksDB calls CompareTimestamp(current_ts, timestamp_lb_) where timestamp_lb_ comes from iter_start_ts;
-// when iter_start_ts is not set, timestamp_lb_ is nullptr → bz2 is nil here.
+// RocksDB checks for an unset timestamp bound before comparing and never passes nil; nil sorts first for other callers.
 func compareTS(bz1, bz2 []byte) int {
 	if bz1 == nil && bz2 == nil {
 		return 0

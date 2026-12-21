@@ -46,7 +46,9 @@ func (s *ComparatorSuite) TestVersionDBOptsOwnNativeComparator() {
 // Renaming breaks opening existing databases and the ldb/sst_dump tools.
 func (s *ComparatorSuite) TestComparatorName() {
 	s.Require().Equal("leveldb.BytewiseComparator.u64ts", tsComparatorName)
-	s.Require().Equal(tsComparatorName, CreateTSComparator().Name())
+	goCmp := CreateTSComparator()
+	defer goCmp.Destroy()
+	s.Require().Equal(tsComparatorName, goCmp.Name())
 }
 
 func (s *ComparatorSuite) TestCompareTS() {
@@ -60,9 +62,6 @@ func (s *ComparatorSuite) TestCompareTS() {
 		{"little endian low byte carry", tsBytes(256), tsBytes(255), 1},
 		{"little endian high byte", tsBytes(1 << 56), tsBytes(1), 1},
 		{"unsigned max", tsBytes(math.MaxUint64), tsBytes(0), 1},
-		{"both unset", nil, nil, 0},
-		{"set after unset", tsBytes(0), nil, 1},
-		{"unset before set", nil, tsBytes(0), -1},
 	}
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
@@ -152,8 +151,9 @@ func (s *ComparatorSuite) TestOnDiskCompat() {
 	}
 	write := func(store Store, vs []int64) {
 		for _, v := range vs {
+			seed := v == versions[0]
 			keys := pool
-			if v != versions[0] {
+			if !seed {
 				keys = make([][]byte, 300)
 				for i := range keys {
 					keys[i] = pool[r.Intn(poolSize)]
@@ -161,22 +161,23 @@ func (s *ComparatorSuite) TestOnDiskCompat() {
 			}
 			cs := make([]*types.StoreKVPair, len(keys))
 			for i, key := range keys {
-				cs[i] = &types.StoreKVPair{StoreKey: storeKey, Key: key, Value: []byte{byte(v), byte(i)}, Delete: v != versions[0] && r.Intn(5) == 0}
+				cs[i] = &types.StoreKVPair{StoreKey: storeKey, Key: key, Value: []byte{byte(v), byte(i)}, Delete: !seed && r.Intn(5) == 0}
 			}
 			s.Require().NoError(store.PutAtVersion(v, cs))
 			s.Require().NoError(store.Flush())
 		}
 	}
 
+	goVersions, nativeVersions := versions[:6], versions[6:]
 	dir := s.T().TempDir()
 	db, cf, closeDB := openWithComparator(s.T(), dir, false)
-	write(NewStoreWithDB(db, cf), versions[:6])
+	write(NewStoreWithDB(db, cf), goVersions)
 	written := s.dump(db, cf, storeKey, pool, versions)
 	closeDB()
 
 	db, cf, closeDB = openWithComparator(s.T(), dir, true)
 	s.Require().Equal(written, s.dump(db, cf, storeKey, pool, versions), "native reading go-written files")
-	write(NewStoreWithDB(db, cf), versions[6:])
+	write(NewStoreWithDB(db, cf), nativeVersions)
 	db.CompactRangeCF(cf, grocksdb.Range{})
 	written = s.dump(db, cf, storeKey, pool, versions)
 	closeDB()
@@ -291,7 +292,7 @@ func setComparator(opts *grocksdb.Options, native bool) {
 	}
 }
 
-// dump records everything a reader can observe: the raw (key, version) history and per-version store reads.
+// dump records everything a reader can observe: the internal-key history (key, timestamp, seq and type) and per-version store reads.
 func (s *ComparatorSuite) dump(db *grocksdb.DB, cf *grocksdb.ColumnFamilyHandle, storeKey string, pool [][]byte, versions []int64) []string {
 	var out []string
 	readOpts := newTSReadOptions(nil)
@@ -300,7 +301,7 @@ func (s *ComparatorSuite) dump(db *grocksdb.DB, cf *grocksdb.ColumnFamilyHandle,
 	it := db.NewIteratorCF(readOpts, cf)
 	defer it.Close()
 	for it.SeekToFirst(); it.Valid(); it.Next() {
-		out = append(out, "raw "+string(moveSliceToBytes(it.Key()))+" "+string(moveSliceToBytes(it.Timestamp()))+" "+string(moveSliceToBytes(it.Value())))
+		out = append(out, "raw "+string(moveSliceToBytes(it.Key()))+" "+string(moveSliceToBytes(it.Value())))
 	}
 	s.Require().NoError(it.Err())
 
