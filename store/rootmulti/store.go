@@ -159,7 +159,7 @@ func (c *historicalDBCache) insert(version int64, db *pinnedDB) {
 	if len(c.entries) >= c.maxSize {
 		oldest := c.entries[len(c.entries)-1]
 		c.entries = c.entries[:len(c.entries)-1]
-		oldest.db.releaseLogged(c.logger) // borrowed ones close on their last release
+		oldest.db.releaseLogged(c.logger) // if borrowed, it closes on its last release
 	}
 	c.entries = append([]historicalDBEntry{{version: version, db: db}}, c.entries...)
 }
@@ -198,9 +198,7 @@ func (c *historicalDBCache) evictLocked(drop func(historicalDBEntry) bool) error
 	kept := c.entries[:0]
 	for _, e := range c.entries {
 		if drop(e) {
-			if err := e.db.release(); err != nil {
-				errs = append(errs, fmt.Errorf("version %d: %w", e.version, err))
-			}
+			errs = append(errs, e.db.release())
 		} else {
 			kept = append(kept, e)
 		}
@@ -241,20 +239,15 @@ func newPinnedDB(db *memiavl.DB, commitInfo *types.CommitInfo) *pinnedDB {
 	return p
 }
 
-// tryAcquire fails once the last reference is gone, since the DB is then closed or closing.
-func (p *pinnedDB) tryAcquire() bool {
-	return p.addRefs(1)
-}
-
 // retain adds n references for a caller that already holds one.
 func (p *pinnedDB) retain(n int) {
-	if !p.addRefs(int64(n)) {
+	if !p.tryRetain(int64(n)) {
 		panic(fmt.Sprintf("pinnedDB: retain with refs=%d", p.refs.Load()))
 	}
 }
 
-// addRefs adds n only while a reference is held, so a closed DB is never revived.
-func (p *pinnedDB) addRefs(n int64) bool {
+// tryRetain adds n only while a reference is held, so a closed DB is never revived.
+func (p *pinnedDB) tryRetain(n int64) bool {
 	for cur := p.refs.Load(); cur > 0; cur = p.refs.Load() {
 		if p.refs.CompareAndSwap(cur, cur+n) {
 			return true
@@ -268,7 +261,9 @@ func (p *pinnedDB) release() error {
 	case n < 0:
 		panic(fmt.Sprintf("pinnedDB: release with refs=%d", n))
 	case n == 0:
-		return p.db.Close()
+		if err := p.db.Close(); err != nil {
+			return fmt.Errorf("close version %d: %w", p.commitInfo.GetVersion(), err)
+		}
 	}
 	return nil
 }
@@ -276,7 +271,7 @@ func (p *pinnedDB) release() error {
 // releaseLogged is release for callers that can't act on a close error.
 func (p *pinnedDB) releaseLogged(logger log.Logger) {
 	if err := p.release(); err != nil {
-		logger.Error("failed to close read-only DB", "version", p.commitInfo.GetVersion(), "err", err)
+		logger.Error("failed to close read-only DB", "err", err)
 	}
 }
 
@@ -382,10 +377,10 @@ func (rs *Store) acquireQuerySnapshot() *querySnapshot {
 		if snap == nil {
 			return nil
 		}
-		if snap.tryAcquire() {
+		if snap.tryRetain(1) {
 			return snap
 		}
-		// released between Load and CompareAndSwap: a newer one, or nil on close, is published.
+		// released between Load and tryRetain: a newer one, or nil on close, is published.
 	}
 }
 
