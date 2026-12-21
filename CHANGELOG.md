@@ -2,7 +2,6 @@
 
 ## UNRELEASED
 
-- [#172](https://github.com/crypto-org-chain/cronos-store/pull/172) refactor(store): move the historical DB cache into its own file
 - [#173](https://github.com/crypto-org-chain/cronos-store/pull/173) refactor(store): open latest and historical reads through one versionView
 - [#169](https://github.com/crypto-org-chain/cronos-store/pull/169) fix(store): reject unservable historical heights before loading
 - [#164](https://github.com/crypto-org-chain/cronos-store/pull/164) perf(store): reuse cached historical DBs in CacheMultiStoreWithVersion
