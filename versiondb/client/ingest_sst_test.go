@@ -24,12 +24,14 @@ func (s *IngestVersionDBSSTCmdSuite) TestIngestVersionDBSSTCmd() {
 		args          []string
 		expLatest     int64
 		expFileKept   bool
+		missingSST    bool
 	}{
 		{name: "copies sst files by default", expFileKept: true},
 		{name: "moves sst files", args: []string{"--" + flagMoveFiles}},
 		{name: "sets the latest version on a fresh db", args: []string{"--" + flagMaximumVersion, "5"}, expLatest: 5, expFileKept: true},
 		{name: "raises the latest version", latestVersion: 3, args: []string{"--" + flagMaximumVersion, "5"}, expLatest: 5, expFileKept: true},
 		{name: "keeps a higher latest version", latestVersion: 3, args: []string{"--" + flagMaximumVersion, "2"}, expLatest: 3, expFileKept: true},
+		{name: "fails on a missing sst file", missingSST: true},
 	}
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
@@ -41,15 +43,23 @@ func (s *IngestVersionDBSSTCmdSuite) TestIngestVersionDBSSTCmd() {
 			}
 			s.Require().NoError(store.Close())
 
-			sstFile := s.buildSST()
+			sstFile := filepath.Join(s.T().TempDir(), "missing"+SSTFileExtension)
+			if !tc.missingSST {
+				sstFile = s.buildSST()
+			}
 			cmd := IngestVersionDBSSTCmd()
 			cmd.SetArgs(append(append([]string{dir}, tc.args...), sstFile))
-			s.Require().NoError(cmd.Execute())
+			err = cmd.Execute()
 
-			// reopening proves the command released the db lock
-			store, err = tsrocksdb.NewStore(dir)
-			s.Require().NoError(err)
+			// reopening proves the command released the db lock, on failure too
+			store, reopenErr := tsrocksdb.NewStore(dir)
+			s.Require().NoError(reopenErr)
 			defer store.Close()
+			if tc.missingSST {
+				s.Require().Error(err)
+				return
+			}
+			s.Require().NoError(err)
 			latest, err := store.GetLatestVersion()
 			s.Require().NoError(err)
 			s.Require().Equal(tc.expLatest, latest)
