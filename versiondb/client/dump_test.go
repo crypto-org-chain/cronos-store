@@ -32,6 +32,14 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 		},
 		3: {{StoreKey: testStoreKey, Key: []byte("a"), Value: []byte("a3")}},
 	}
+	populate := func(dir string) {
+		store, err := tsrocksdb.NewStore(dir)
+		s.Require().NoError(err)
+		for version := int64(1); version <= 3; version++ {
+			s.Require().NoError(store.PutAtVersion(version, changeSets[version]))
+		}
+		s.Require().NoError(store.Close())
+	}
 	expDumps := map[string]map[int64][]*iavl.KVPair{
 		testStoreKey: {
 			0: nil,
@@ -49,37 +57,42 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 
 	testCases := []struct {
 		name        string
-		missingDB   bool
+		malleate    func(dir string)
 		args        []string
 		expVersions []int64
 		expErrMsg   string
 	}{
 		{
 			name:        "default range dumps up to the latest version",
+			malleate:    populate,
 			expVersions: []int64{0, 1, 2, 3},
 		},
 		{
 			name:        "explicit range is end-exclusive",
+			malleate:    populate,
 			args:        []string{"--" + flagStartVersion, "2", "--" + flagEndVersion, "3"},
 			expVersions: []int64{2},
 		},
 		{
 			name:      "empty range",
+			malleate:  populate,
 			args:      []string{"--" + flagStartVersion, "3", "--" + flagEndVersion, "3"},
 			expErrMsg: "invalid version range",
 		},
 		{
 			name:      "negative start version",
+			malleate:  populate,
 			args:      []string{"--" + flagStartVersion, "-1"},
 			expErrMsg: "invalid start version",
 		},
 		{
 			name:      "missing db is not created",
-			missingDB: true,
+			malleate:  func(string) {},
 			expErrMsg: "IO error",
 		},
 		{
 			name:      "start beyond the latest version",
+			malleate:  populate,
 			args:      []string{"--" + flagStartVersion, "5"},
 			expErrMsg: "invalid version range",
 		},
@@ -90,14 +103,9 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			dir := filepath.Join(s.T().TempDir(), "versiondb")
 			outDir := filepath.Join(s.T().TempDir(), "out")
 
-			if !tc.missingDB {
-				store, err := tsrocksdb.NewStore(dir)
-				s.Require().NoError(err)
-				for version := int64(1); version <= 3; version++ {
-					s.Require().NoError(store.PutAtVersion(version, changeSets[version]))
-				}
-				s.Require().NoError(store.Close())
-			}
+			tc.malleate(dir)
+			_, statErr := os.Stat(dir)
+			dbExisted := statErr == nil
 
 			cmd := DumpVersionDBChangeSetCmd([]string{testStoreKey, testOtherStoreKey})
 			cmd.SetArgs(append([]string{dir, outDir}, tc.args...))
@@ -105,9 +113,8 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			if tc.expErrMsg != "" {
 				s.Require().ErrorContains(err, tc.expErrMsg)
 				s.Require().NoDirExists(outDir)
-				if tc.missingDB {
-					s.Require().NoDirExists(dir)
-				}
+				_, statErr := os.Stat(dir)
+				s.Require().Equal(dbExisted, statErr == nil, "source db must not be created")
 				return
 			}
 			s.Require().NoError(err)
