@@ -655,7 +655,7 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 				height := h.height(rs.EarliestVersion(), rs.LatestVersion())
 
 				cache := rs.historicalDBCache
-				for i := 0; i < cap(cache.loadSem); i++ {
+				for range cap(cache.loadSem) {
 					cache.loadSem <- struct{}{}
 				}
 				t.Cleanup(func() {
@@ -679,7 +679,7 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 
 func TestCommitEvictsPrunedCachedDB(t *testing.T) {
 	rs, _ := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		rs.Commit()
 	}
 	pruned := rs.EarliestVersion()
@@ -688,6 +688,7 @@ func TestCommitEvictsPrunedCachedDB(t *testing.T) {
 	require.Contains(t, cachedRefs(rs.historicalDBCache), pruned)
 
 	commitUntilPruned(t, rs, pruned)
+	// the loop's last commit may have read the earliest version just before the prune landed.
 	rs.Commit()
 	require.NotContains(t, cachedRefs(rs.historicalDBCache), pruned, "a pruned height's DB keeps its deleted snapshot mapped")
 }
@@ -1205,15 +1206,18 @@ func TestReadPathsReleasePinnedDBs(t *testing.T) {
 
 func TestPinnedDBRefMisusePanics(t *testing.T) {
 	testCases := []struct {
-		name string
-		use  func(p *pinnedDB)
+		name     string
+		use      func(p *pinnedDB)
+		wantRefs int64
 	}{
-		{"release past zero", func(p *pinnedDB) { _ = p.release() }},
-		{"retain at zero", func(p *pinnedDB) { p.retain(1) }},
+		{"release past zero", func(p *pinnedDB) { _ = p.release() }, -1},
+		{"retain at zero leaves the count", func(p *pinnedDB) { p.retain(1) }, 0},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Panics(t, func() { tc.use(&pinnedDB{}) })
+			p := &pinnedDB{}
+			require.Panics(t, func() { tc.use(p) })
+			require.Equal(t, tc.wantRefs, p.refs.Load())
 		})
 	}
 }

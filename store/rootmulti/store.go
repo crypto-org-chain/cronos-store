@@ -41,19 +41,24 @@ func newPinnedDB(db *memiavl.DB, commitInfo *types.CommitInfo) *pinnedDB {
 
 // tryAcquire fails once the last reference is gone, since the DB is then closed or closing.
 func (p *pinnedDB) tryAcquire() bool {
-	for n := p.refs.Load(); n > 0; n = p.refs.Load() {
-		if p.refs.CompareAndSwap(n, n+1) {
+	return p.addRefs(1)
+}
+
+// retain adds n references for a caller that already holds one.
+func (p *pinnedDB) retain(n int) {
+	if !p.addRefs(int64(n)) {
+		panic(fmt.Sprintf("pinnedDB: retain with refs=%d", p.refs.Load()))
+	}
+}
+
+// addRefs adds n only while a reference is held, so a closed DB is never revived.
+func (p *pinnedDB) addRefs(n int64) bool {
+	for cur := p.refs.Load(); cur > 0; cur = p.refs.Load() {
+		if p.refs.CompareAndSwap(cur, cur+n) {
 			return true
 		}
 	}
 	return false
-}
-
-// retain adds n references for a caller that already holds one; a closed DB can't be revived.
-func (p *pinnedDB) retain(n int) {
-	if prev := p.refs.Add(int64(n)) - int64(n); prev <= 0 {
-		panic(fmt.Sprintf("pinnedDB: retain with refs=%d", prev))
-	}
 }
 
 func (p *pinnedDB) release() error {
@@ -248,7 +253,7 @@ func (rs *Store) Commit() types.CommitID {
 	}
 
 	info := rs.publishQuerySnapshot()
-	// memiavl prunes in the background, so a pruned DB is evicted by the first commit after pruning finishes.
+	// memiavl prunes in the background, so a pruned height's DB is evicted by the first commit after pruning finishes.
 	rs.historicalDBCache.evictBelow(rs.earliestVersion(rs.db))
 	return info.CommitID()
 }
