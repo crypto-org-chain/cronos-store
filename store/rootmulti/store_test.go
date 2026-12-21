@@ -581,23 +581,9 @@ func TestHistoricalDBCacheEviction(t *testing.T) {
 
 	// After loading numVersions entries into a cache of maxSize, only the most
 	// recently used maxSize entries should remain.
-	smallCache.mu.Lock()
-	cacheLen := len(smallCache.entries)
-	cachedVersions := make(map[int64]bool)
-	for _, e := range smallCache.entries {
-		cachedVersions[e.version] = true
-	}
-	smallCache.mu.Unlock()
-
-	require.Equal(t, maxSize, cacheLen, "cache should hold exactly maxSize entries")
-
-	// The oldest entries (versions[0] and versions[1]) should have been evicted.
-	for i := 0; i < numVersions-maxSize; i++ {
-		require.False(t, cachedVersions[versions[i]], "oldest versions should be evicted")
-	}
-	// The newest entries should remain.
-	for i := numVersions - maxSize; i < numVersions; i++ {
-		require.True(t, cachedVersions[versions[i]], "newest versions should be cached")
+	require.Equal(t, []int64{versions[3], versions[2]}, cachedVersions(smallCache), "only the newest maxSize versions stay cached")
+	for _, evicted := range entries[:numVersions-maxSize] {
+		require.Empty(t, evicted.db.Trees(), "an evicted unborrowed DB must be closed")
 	}
 
 	// Close the small cache (not the store's).
@@ -1730,6 +1716,10 @@ func TestReadPathsReleasePinnedDBs(t *testing.T) {
 	cached := len(rs.historicalDBCache.entries)
 	require.NoError(t, query(latest, true))
 	require.Len(t, rs.historicalDBCache.entries, cached)
+}
+
+func TestPinnedDBReleasePastZeroPanics(t *testing.T) {
+	require.Panics(t, func() { _ = (&pinnedDB{}).release() })
 }
 
 func TestAcquireQuerySnapshotSkipsReleasedSnapshot(t *testing.T) {
