@@ -519,6 +519,9 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if startVersion < 0 {
+				return fmt.Errorf("invalid start version: %d", startVersion)
+			}
 			endVersion, err := cmd.Flags().GetInt64(flagEndVersion)
 			if err != nil {
 				return err
@@ -537,9 +540,6 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 				}
 				endVersion = latestVersion + 1
 				fmt.Println("end version not specified, default to latest version + 1,", endVersion)
-			}
-			if startVersion < 0 {
-				return fmt.Errorf("invalid start version: %d", startVersion)
 			}
 			if endVersion <= startVersion {
 				return fmt.Errorf("invalid version range: %d >= %d", startVersion, endVersion)
@@ -589,6 +589,9 @@ func dumpVersionDBChangeSet(versionDB tsrocksdb.Store, storeKey string, version 
 		value := make([]byte, len(it.Value()))
 		copy(value, it.Value())
 		pairs = append(pairs, &iavl.KVPair{Key: key, Value: value})
+	}
+	if err := it.Error(); err != nil {
+		return err
 	}
 
 	fp, err := createFile(outputFile)

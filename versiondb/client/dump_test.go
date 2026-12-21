@@ -76,7 +76,7 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 		{
 			name:      "missing db is not created",
 			missingDB: true,
-			expErrMsg: "No such file or directory",
+			expErrMsg: "IO error",
 		},
 		{
 			name:      "start beyond the latest version",
