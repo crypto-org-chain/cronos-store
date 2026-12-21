@@ -798,15 +798,18 @@ func borrowAsync(c *historicalDBCache, version int64, load func() (*memiavl.DB, 
 	return ch
 }
 
-// borrowJoined starts n borrowers and returns once one is loading and the rest wait on its load.
+// borrowJoined starts n borrowers on a blocking load and returns once one is loading and the rest wait on it.
 func borrowJoined(t *testing.T, c *historicalDBCache, version int64, n int, load func() (*memiavl.DB, error)) ([]<-chan borrowResult, *historicalDBLoad) {
 	t.Helper()
 	pending := make([]<-chan borrowResult, n)
 	for i := range pending {
 		pending[i] = borrowAsync(c, version, load)
 	}
-	require.Eventually(t, func() bool { return loadingCall(c, version) != nil }, 10*time.Second, time.Millisecond)
-	call := loadingCall(c, version)
+	var call *historicalDBLoad
+	require.Eventually(t, func() bool {
+		call = loadingCall(c, version)
+		return call != nil
+	}, 10*time.Second, time.Millisecond, "no borrower started the load")
 	waitForWaiters(t, c, call, n-1)
 	return pending, call
 }
@@ -1018,7 +1021,7 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 				height := h.height(rs.EarliestVersion(), rs.LatestVersion())
 
 				cache := rs.historicalDBCache
-				for i := 0; i < cap(cache.loadSem); i++ {
+				for range cap(cache.loadSem) {
 					cache.loadSem <- struct{}{}
 				}
 				t.Cleanup(func() {
@@ -1085,7 +1088,7 @@ func TestHistoricalDBCacheEvictBelow(t *testing.T) {
 
 func TestCommitEvictsPrunedCachedDB(t *testing.T) {
 	rs, _ := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		rs.Commit()
 	}
 	pruned := rs.EarliestVersion()
@@ -1094,6 +1097,7 @@ func TestCommitEvictsPrunedCachedDB(t *testing.T) {
 	require.Contains(t, cachedRefs(rs.historicalDBCache), pruned)
 
 	commitUntilPruned(t, rs, pruned)
+	// the loop's last commit may have read the earliest version just before the prune landed.
 	rs.Commit()
 	require.NotContains(t, cachedRefs(rs.historicalDBCache), pruned, "a pruned height's DB keeps its deleted snapshot mapped")
 }
