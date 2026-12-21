@@ -30,12 +30,16 @@ func NewVersionDBOpts(sstFileWriter bool) *grocksdb.Options {
 
 	// 1G block cache
 	bbto.SetBlockSize(32 * 1024)
-	bbto.SetBlockCache(grocksdb.NewLRUCache(1 << 30))
+	cache := grocksdb.NewLRUCache(1 << 30)
+	bbto.SetBlockCache(cache)
 
 	bbto.SetFilterPolicy(grocksdb.NewRibbonHybridFilterPolicy(9.9, 1))
 	bbto.SetIndexType(grocksdb.KBinarySearchWithFirstKey)
 	bbto.SetOptimizeFiltersForMemory(true)
 	opts.SetBlockBasedTableFactory(bbto)
+	// the table factory keeps its own references to the cache and filter policy, and Options.Destroy never frees these handles
+	bbto.Destroy()
+	cache.Destroy()
 	// improve sst file creation speed: compaction or sst file writer.
 	opts.SetCompressionOptionsParallelThreads(4)
 
