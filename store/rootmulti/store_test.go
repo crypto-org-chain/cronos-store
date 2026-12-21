@@ -690,13 +690,7 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 
 	const staleBorrowers = 3
 	unblockStale := make(chan struct{})
-	stale := make([]<-chan borrowResult, staleBorrowers)
-	for i := range stale {
-		stale[i] = borrowAsync(cache, targetVersion, gatedLoad(unblockStale, loadOK))
-	}
-	require.Eventually(t, func() bool { return loadingCall(cache, targetVersion) != nil }, 10*time.Second, time.Millisecond)
-	staleCall := loadingCall(cache, targetVersion)
-	waitForWaiters(t, cache, staleCall, staleBorrowers-1)
+	stale, staleCall := borrowJoined(t, cache, targetVersion, staleBorrowers, gatedLoad(unblockStale, loadOK))
 
 	// a reload lands while the stale load is in flight.
 	require.NoError(t, cache.invalidate())
@@ -780,12 +774,12 @@ func gatedLoad(unblock <-chan struct{}, load func() (*memiavl.DB, error)) func()
 type borrowResult struct {
 	db       *pinnedDB
 	err      error
-	panicked bool
+	panicVal any
 }
 
 func (r borrowResult) mustDB(t *testing.T) *pinnedDB {
 	t.Helper()
-	require.False(t, r.panicked)
+	require.Nil(t, r.panicVal)
 	require.NoError(t, r.err)
 	return r.db
 }
@@ -796,12 +790,25 @@ func borrowAsync(c *historicalDBCache, version int64, load func() (*memiavl.DB, 
 	go func() {
 		var r borrowResult
 		defer func() {
-			r.panicked = recover() != nil
+			r.panicVal = recover()
 			ch <- r
 		}()
 		r.db, r.err = c.borrow(version, pinLoad(load))
 	}()
 	return ch
+}
+
+// borrowJoined starts n borrowers and returns once one is loading and the rest wait on its load.
+func borrowJoined(t *testing.T, c *historicalDBCache, version int64, n int, load func() (*memiavl.DB, error)) ([]<-chan borrowResult, *historicalDBLoad) {
+	t.Helper()
+	pending := make([]<-chan borrowResult, n)
+	for i := range pending {
+		pending[i] = borrowAsync(c, version, load)
+	}
+	require.Eventually(t, func() bool { return loadingCall(c, version) != nil }, 10*time.Second, time.Millisecond)
+	call := loadingCall(c, version)
+	waitForWaiters(t, c, call, n-1)
+	return pending, call
 }
 
 func TestCacheMultiStoreWithVersionCloser(t *testing.T) {
@@ -890,19 +897,14 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 				loads.Add(1)
 				return tc.load()
 			})
-			pending := make([]<-chan borrowResult, borrowers)
-			for i := range pending {
-				pending[i] = borrowAsync(cache, version, load)
-			}
-			require.Eventually(t, func() bool { return loadingCall(cache, version) != nil }, 10*time.Second, time.Millisecond)
-			waitForWaiters(t, cache, loadingCall(cache, version), borrowers-1)
+			pending, _ := borrowJoined(t, cache, version, borrowers, load)
 			close(unblock)
 
 			var panics int
 			var shared *pinnedDB
 			for _, ch := range pending {
 				r := <-ch
-				if r.panicked {
+				if r.panicVal != nil {
 					panics++
 					continue
 				}
@@ -941,19 +943,14 @@ func TestHistoricalDBCacheCloseMidLoad(t *testing.T) {
 		return db, err
 	})
 	const borrowers = 3
-	pending := make([]<-chan borrowResult, borrowers)
-	for i := range pending {
-		pending[i] = borrowAsync(cache, version, load)
-	}
-	require.Eventually(t, func() bool { return loadingCall(cache, version) != nil }, 10*time.Second, time.Millisecond)
-	waitForWaiters(t, cache, loadingCall(cache, version), borrowers-1)
+	pending, _ := borrowJoined(t, cache, version, borrowers, load)
 
 	require.NoError(t, cache.close())
 	close(unblock)
 
 	for _, ch := range pending {
 		r := <-ch
-		require.False(t, r.panicked)
+		require.Nil(t, r.panicVal)
 		require.ErrorIs(t, r.err, errHistoricalDBCacheClosed)
 	}
 	require.Empty(t, loaded.Trees(), "a DB no borrower got must be closed")
@@ -1000,8 +997,6 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 	pruned := func(t *testing.T) *Store {
 		t.Helper()
 		rs, _ := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
-		rs.Commit()
-		rs.Commit()
 		commitUntilPruned(t, rs, 2)
 		return rs
 	}
@@ -1076,7 +1071,7 @@ func TestHistoricalDBCacheEvictBelow(t *testing.T) {
 				require.NoError(t, pruned.release())
 			}
 
-			require.NoError(t, cache.evictBelow(versions[1]))
+			cache.evictBelow(versions[1])
 
 			require.Equal(t, []int64{versions[2], versions[1]}, cachedVersions(cache), "retained entries keep their LRU order")
 			if tc.borrowed {
@@ -1089,9 +1084,8 @@ func TestHistoricalDBCacheEvictBelow(t *testing.T) {
 }
 
 func TestCommitEvictsPrunedCachedDB(t *testing.T) {
-	rs, key := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
+	rs, _ := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
 	for i := 0; i < 3; i++ {
-		rs.GetKVStore(key).Set([]byte("k"), []byte{byte(i)})
 		rs.Commit()
 	}
 	pruned := rs.EarliestVersion()
@@ -1100,11 +1094,8 @@ func TestCommitEvictsPrunedCachedDB(t *testing.T) {
 	require.Contains(t, cachedRefs(rs.historicalDBCache), pruned)
 
 	commitUntilPruned(t, rs, pruned)
-	require.Eventually(t, func() bool {
-		rs.Commit()
-		_, cached := cachedRefs(rs.historicalDBCache)[pruned]
-		return !cached
-	}, 10*time.Second, time.Millisecond, "a pruned height's DB keeps its deleted snapshot mapped")
+	rs.Commit()
+	require.NotContains(t, cachedRefs(rs.historicalDBCache), pruned, "a pruned height's DB keeps its deleted snapshot mapped")
 }
 
 // memiavl.Load falls back to the latest reachable version for a target past the WAL.
