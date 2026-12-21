@@ -43,6 +43,7 @@ type historicalDBCache struct {
 	loading map[int64]*historicalDBLoad
 	closed  bool
 	loadSem chan struct{} // bounds concurrent slow-path loads to maxSize
+	logger  log.Logger
 }
 
 // historicalDBLoad is an in-flight load that concurrent misses for the same
@@ -59,7 +60,7 @@ var (
 	errHistoricalDBLoadAborted = stderrors.New("historicalDBCache: load did not complete")
 )
 
-func newHistoricalDBCache(maxSize int) *historicalDBCache {
+func newHistoricalDBCache(maxSize int, logger log.Logger) *historicalDBCache {
 	if maxSize <= 0 {
 		maxSize = defaultHistoricalDBCacheSize
 	}
@@ -67,6 +68,14 @@ func newHistoricalDBCache(maxSize int) *historicalDBCache {
 		maxSize: maxSize,
 		loading: make(map[int64]*historicalDBLoad),
 		loadSem: make(chan struct{}, maxSize),
+		logger:  logger,
+	}
+}
+
+// releaseDB drops the cache's reference and logs a close error, which no caller can act on.
+func (c *historicalDBCache) releaseDB(db *pinnedDB) {
+	if err := db.release(); err != nil {
+		c.logger.Error("failed to close historical DB", "err", err)
 	}
 }
 
@@ -120,12 +129,12 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 		c.mu.Lock()
 		// Removing the load and inserting the entry under one lock means later
 		// borrowers either joined call (counted in waiters) or will find the entry.
-		current := c.loading[version] == call // only invalidate removes another call's entry
+		current := c.loading[version] == call // false only when invalidate dropped this load; the slot may now hold a fresh one
 		if current {
 			delete(c.loading, version)
 		}
 		switch {
-		case call.err != nil:
+		case call.err != nil: // borrowers get the error; nothing to publish
 		case c.closed:
 			call.err = errHistoricalDBCacheClosed
 		case !current:
@@ -139,7 +148,7 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 		}
 		c.mu.Unlock()
 		if call.db == nil && db != nil {
-			_ = db.release()
+			c.releaseDB(db)
 		}
 		close(call.done)
 	}()
@@ -157,11 +166,13 @@ func (c *historicalDBCache) insert(version int64, db *pinnedDB) {
 	if len(c.entries) >= c.maxSize {
 		oldest := c.entries[len(c.entries)-1]
 		c.entries = c.entries[:len(c.entries)-1]
-		_ = oldest.db.release() // borrowers still holding it keep it open
+		c.releaseDB(oldest.db) // borrowers still holding it keep it open
 	}
 	c.entries = append([]historicalDBEntry{{version: version, db: db}}, c.entries...)
 }
 
+// close drains the cache; entries still borrowed are closed by release() once
+// their last borrower is done.
 func (c *historicalDBCache) close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -178,7 +189,7 @@ func (c *historicalDBCache) invalidate() error {
 	return c.evictLocked(evictAll)
 }
 
-// evictBelow drops pruned heights, which reads reject, so they stop pinning deleted snapshot files; only historical reads call it.
+// evictBelow drops heights below earliest, which reads reject, so they stop pinning deleted snapshot files.
 func (c *historicalDBCache) evictBelow(earliest int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -311,7 +322,7 @@ func NewStore(dir string, logger log.Logger, sdk46Compact, supportExportNonSnaps
 		listeners:    make(map[types.StoreKey]*types.MemoryListener),
 		chainId:      chainId,
 
-		historicalDBCache: newHistoricalDBCache(defaultHistoricalDBCacheSize),
+		historicalDBCache: newHistoricalDBCache(defaultHistoricalDBCacheSize, logger),
 	}
 }
 
@@ -434,7 +445,12 @@ func (rs *Store) Commit() types.CommitID {
 		}
 	}
 
-	return rs.publishQuerySnapshot().CommitID()
+	info := rs.publishQuerySnapshot()
+	// memiavl prunes snapshots in the background after a commit, so a pruned DB stays cached at most one more block.
+	if err := rs.historicalDBCache.evictBelow(rs.earliestVersion(rs.db)); err != nil {
+		rs.logger.Error("failed to close pruned historical DB", "err", err)
+	}
+	return info.CommitID()
 }
 
 func (rs *Store) Close() error {
@@ -588,10 +604,8 @@ func (rs *Store) openVersion(version int64) (versionView, error) {
 	mounted, earliest := snap.stores, rs.earliestVersion(snap.db)
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
 	rs.releaseQuerySnapshot(snap)
-	if err := rs.historicalDBCache.evictBelow(earliest); err != nil {
-		rs.logger.Error("failed to close pruned historical DB", "err", err)
-	}
-	// reject before borrowing: a load for these heights reads a full snapshot only to fail.
+	// reject before borrowing so an unservable height never waits for a load slot; with earliest
+	// unreadable (0), a pruned height falls through to a load that rejects it.
 	if version < earliest || version > latest {
 		return versionView{}, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d is outside the retained range %d..%d", version, earliest, latest)
 	}
@@ -660,7 +674,7 @@ func (rs *Store) EarliestVersion() int64 {
 	return rs.earliestVersion(snap.db)
 }
 
-// earliestVersion is 0 when it can't be read, so a pruned height falls through to a load that rejects it.
+// earliestVersion is 0 when it can't be read.
 func (rs *Store) earliestVersion(db *memiavl.DB) int64 {
 	// memiavl prunes WAL entries up to the earliest retained snapshot, so the
 	// earliest queryable version is the version of that snapshot.
