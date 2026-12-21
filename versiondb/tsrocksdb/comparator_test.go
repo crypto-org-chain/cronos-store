@@ -69,6 +69,20 @@ func (s *ComparatorSuite) TestCompareTS() {
 			s.Require().Equal(tc.expected, sign(nativeCompareTS(tc.a, tc.b)), "native")
 		})
 	}
+	// Go only: the native comparator never receives nil from rocksdb and does not handle it.
+	for _, tc := range []struct {
+		name     string
+		a, b     []byte
+		expected int
+	}{
+		{"both nil", nil, nil, 0},
+		{"set after nil", tsBytes(0), nil, 1},
+		{"nil before set", nil, tsBytes(0), -1},
+	} {
+		s.Run(tc.name, func() {
+			s.Require().Equal(tc.expected, sign(compareTS(tc.a, tc.b)))
+		})
+	}
 }
 
 func (s *ComparatorSuite) TestCompareWithoutTS() {
@@ -151,9 +165,9 @@ func (s *ComparatorSuite) TestOnDiskCompat() {
 	}
 	write := func(store Store, vs []int64) {
 		for _, v := range vs {
-			seed := v == versions[0]
+			fullPool := v == versions[0]
 			keys := pool
-			if !seed {
+			if !fullPool {
 				keys = make([][]byte, 300)
 				for i := range keys {
 					keys[i] = pool[r.Intn(poolSize)]
@@ -161,7 +175,7 @@ func (s *ComparatorSuite) TestOnDiskCompat() {
 			}
 			cs := make([]*types.StoreKVPair, len(keys))
 			for i, key := range keys {
-				cs[i] = &types.StoreKVPair{StoreKey: storeKey, Key: key, Value: []byte{byte(v), byte(i)}, Delete: !seed && r.Intn(5) == 0}
+				cs[i] = &types.StoreKVPair{StoreKey: storeKey, Key: key, Value: []byte{byte(v), byte(i)}, Delete: !fullPool && r.Intn(5) == 0}
 			}
 			s.Require().NoError(store.PutAtVersion(v, cs))
 			s.Require().NoError(store.Flush())
@@ -240,7 +254,7 @@ func (s *ComparatorSuite) TestSSTWriterCompat() {
 			defer it.Close()
 			var got []string
 			for it.SeekToFirst(); it.Valid(); it.Next() {
-				// with iter_start_ts set, keys come back in internal form: key | ts | 8-byte seq and type
+				// with iter_start_ts set, keys are internal keys (key | ts | seq and type)
 				key := moveSliceToBytes(it.Key())
 				got = append(got, string(key[:len(key)-8]))
 			}
@@ -292,7 +306,7 @@ func setComparator(opts *grocksdb.Options, native bool) {
 	}
 }
 
-// dump records everything a reader can observe: the internal-key history (key, timestamp, seq and type) and per-version store reads.
+// dump records what a reader can observe: internal keys (key | ts | seq and type) and per-version store reads.
 func (s *ComparatorSuite) dump(db *grocksdb.DB, cf *grocksdb.ColumnFamilyHandle, storeKey string, pool [][]byte, versions []int64) []string {
 	var out []string
 	readOpts := newTSReadOptions(nil)

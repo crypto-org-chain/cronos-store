@@ -33,7 +33,7 @@ static uint64_t vdb_decode_fixed64(const char* p) {
   return v;
 }
 
-// RocksDB checks for an unset timestamp bound before comparing, so a and b are never NULL.
+// RocksDB passes only 8-byte timestamps, as its builtin asserts, so neither NULL nor length is checked.
 static int vdb_compare_ts(void* state, const char* a, size_t alen, const char* b, size_t blen) {
   uint64_t x = vdb_decode_fixed64(a), y = vdb_decode_fixed64(b);
   return x < y ? -1 : (x > y ? 1 : 0);
@@ -115,15 +115,15 @@ func cBool(v bool) C.uchar {
 
 // compareTS compares timestamp as little endian encoded integers.
 //
-// NOTICE: the behavior must be identical to rocksdb builtin comparator "leveldb.BytewiseComparator.u64ts".
-// RocksDB checks for an unset timestamp bound before comparing and never passes nil; nil sorts first for other callers.
+// NOTICE: for 8-byte timestamps the behavior must be identical to rocksdb builtin comparator "leveldb.BytewiseComparator.u64ts".
+// RocksDB never passes nil; nil sorts first for direct callers of the exported comparator.
 func compareTS(bz1, bz2 []byte) int {
 	if bz1 == nil && bz2 == nil {
 		return 0
 	} else if bz2 == nil {
-		return 1 // any set timestamp > unset (nullptr)
+		return 1
 	} else if bz1 == nil {
-		return -1 // unset (nullptr) < any set timestamp
+		return -1
 	}
 	ts1 := binary.LittleEndian.Uint64(bz1)
 	ts2 := binary.LittleEndian.Uint64(bz2)
