@@ -31,8 +31,9 @@ type rocksDBIterator struct {
 
 var _ versiondb.Iterator = (*rocksDBIterator)(nil)
 
-// newRocksDBIterator owns readOpts and bounds it to prefix+[start, end), so rocksdb skips other stores and deleted tails.
-func newRocksDBIterator(db *grocksdb.DB, cf *grocksdb.ColumnFamilyHandle, readOpts *grocksdb.ReadOptions, prefix, start, end []byte, isReverse, skipVersionZero bool) *rocksDBIterator {
+// newRocksDBIterator bounds its own ReadOptions to prefix+[start, end), so rocksdb skips other stores and deleted tails.
+func newRocksDBIterator(db *grocksdb.DB, cf *grocksdb.ColumnFamilyHandle, version *int64, prefix, start, end []byte, isReverse, skipVersionZero bool) *rocksDBIterator {
+	readOpts := newTSReadOptions(version)
 	lower, upper := iterateWithPrefix(prefix, start, end)
 	readOpts.SetIterateLowerBound(lower)
 	readOpts.SetIterateUpperBound(upper)

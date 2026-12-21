@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"runtime"
-	"sync"
 
 	"github.com/cosmos/iavl"
 	"github.com/crypto-org-chain/cronos-store/versiondb"
@@ -38,23 +36,10 @@ var (
 
 	// latestReadOpts is shared by concurrent reads and must never be mutated.
 	latestReadOpts = newTSReadOptions(nil)
-
-	versionedReadOptsPool = sync.Pool{New: func() any {
-		ro := &versionedReadOpts{opts: grocksdb.NewDefaultReadOptions(), ts: make([]byte, TimestampSize)}
-		// sync.Pool drops idle entries on GC without freeing the C object.
-		runtime.AddCleanup(ro, (*grocksdb.ReadOptions).Destroy, ro.opts)
-		return ro
-	}}
 )
 
 func init() {
 	defaultSyncWriteOpts.SetSync(true)
-}
-
-// versionedReadOpts keeps ts in its own allocation: opts references it, and the cleanup must not keep ro reachable.
-type versionedReadOpts struct {
-	opts *grocksdb.ReadOptions
-	ts   []byte
 }
 
 type Store struct {
@@ -121,11 +106,9 @@ func (s Store) GetAtVersionSlice(storeKey string, key []byte, version *int64) (*
 		return s.getSlice(latestReadOpts, key)
 	}
 
-	ro := versionedReadOptsPool.Get().(*versionedReadOpts)
-	defer versionedReadOptsPool.Put(ro) // safe: the read completes synchronously before this function returns
-	binary.LittleEndian.PutUint64(ro.ts, uint64(*version))
-	ro.opts.SetTimestamp(ro.ts)
-	return s.getSlice(ro.opts, key)
+	readOpts := newTSReadOptions(version)
+	defer readOpts.Destroy() // the returned Slice owns its own copy, so it does not reference readOpts
+	return s.getSlice(readOpts, key)
 }
 
 func (s Store) getSlice(readOpts *grocksdb.ReadOptions, key []byte) (*grocksdb.Slice, error) {
@@ -194,7 +177,7 @@ func (s Store) iteratorAtVersion(storeKey string, start, end []byte, version *in
 		return nil, errKeyEmpty
 	}
 
-	return newRocksDBIterator(s.db, s.cfHandle, newTSReadOptions(version), storePrefix(storeKey), start, end, reverse, s.skipVersionZero), nil
+	return newRocksDBIterator(s.db, s.cfHandle, version, storePrefix(storeKey), start, end, reverse, s.skipVersionZero), nil
 }
 
 // FeedChangeSet is used to migrate legacy change sets into versiondb

@@ -2,8 +2,6 @@ package tsrocksdb
 
 import (
 	"fmt"
-	"runtime"
-	"sync"
 	"testing"
 
 	"github.com/cosmos/iavl"
@@ -172,43 +170,6 @@ func (s *ReadSuite) TestGet() {
 			s.Require().NoError(err)
 			s.Require().Equal(tc.expected != nil, has)
 		})
-	}
-}
-
-func (s *ReadSuite) TestConcurrentVersionedGets() {
-	const versions = 20
-	for v := int64(3); v <= versions; v++ {
-		s.Require().NoError(s.store.PutAtVersion(v, []*types.StoreKVPair{
-			{StoreKey: testStoreKey, Key: []byte("v"), Value: []byte{byte(v)}},
-		}))
-	}
-
-	var wg sync.WaitGroup
-	errs := make(chan error, versions)
-	for g := int64(3); g <= versions; g++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range 200 {
-				if i%50 == 0 {
-					// lets the pool drop entries so their cleanups destroy ReadOptions while other Gets run
-					runtime.GC()
-				}
-				value, err := s.store.GetAtVersion(testStoreKey, []byte("v"), versionPtr(g))
-				if err == nil && (len(value) != 1 || value[0] != byte(g)) {
-					err = fmt.Errorf("version %d read %v", g, value)
-				}
-				if err != nil {
-					errs <- err
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		s.Require().NoError(err)
 	}
 }
 
