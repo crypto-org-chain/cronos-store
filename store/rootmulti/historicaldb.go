@@ -73,11 +73,11 @@ func (c *historicalDBCache) lookup(version int64) *pinnedDB {
 // if it is not cached. Concurrent misses for one version share a single load.
 // load returns a DB holding one reference, which goes to the first borrower; the cache adds its own when it lists the DB.
 func (c *historicalDBCache) borrow(version int64, load func() (*pinnedDB, error)) (*pinnedDB, error) {
-	db, call, loader, err := c.begin(version)
+	db, call, own, err := c.claim(version)
 	switch {
 	case err != nil || db != nil:
 		return db, err
-	case loader:
+	case own:
 		c.fill(version, call, load)
 	default:
 		<-call.done
@@ -85,8 +85,8 @@ func (c *historicalDBCache) borrow(version int64, load func() (*pinnedDB, error)
 	return call.db, call.err
 }
 
-// begin returns the cached DB, or the in-flight load to wait on; loader means the caller must run that load.
-func (c *historicalDBCache) begin(version int64) (db *pinnedDB, call *historicalDBLoad, loader bool, err error) {
+// claim returns the cached DB, or the in-flight load to wait on; own means the caller must run that load.
+func (c *historicalDBCache) claim(version int64) (*pinnedDB, *historicalDBLoad, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -99,7 +99,7 @@ func (c *historicalDBCache) begin(version int64) (db *pinnedDB, call *historical
 		call.waiters++
 		return nil, call, false, nil
 	}
-	call = &historicalDBLoad{done: make(chan struct{})}
+	call := &historicalDBLoad{done: make(chan struct{})}
 	c.loading[version] = call
 	return nil, call, true, nil
 }
@@ -108,13 +108,14 @@ func (c *historicalDBCache) begin(version int64) (db *pinnedDB, call *historical
 // publishes the result to every waiter even if load panics.
 func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load func() (*pinnedDB, error)) {
 	var db *pinnedDB
-	call.err = errHistoricalDBLoadAborted // kept if load panics
+	loadErr := errHistoricalDBLoadAborted // kept if load panics
+	call.err = errHistoricalDBLoadAborted // kept if publish panics, so waiters never see a nil DB and nil error
 	defer func() {
-		c.publish(version, call, db)
+		defer close(call.done)
+		c.publish(version, call, db, loadErr)
 		if call.db == nil && db != nil {
 			db.releaseLogged(c.logger)
 		}
-		close(call.done)
 	}()
 
 	// Cap concurrent loads at maxSize so a burst of distinct-version queries
@@ -122,11 +123,11 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 	c.loadSem <- struct{}{}
 	defer func() { <-c.loadSem }()
 
-	db, call.err = load()
+	db, loadErr = load()
 }
 
-// publish sets call's result and lists db unless the load was dropped or failed.
-func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *pinnedDB) {
+// publish sets call's result, and caches db unless the load failed or was invalidated.
+func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *pinnedDB, loadErr error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// Removing the load and inserting the entry under one lock means later
@@ -136,17 +137,18 @@ func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *p
 		delete(c.loading, version)
 	}
 	switch {
-	case call.err != nil: // borrowers get the error; nothing to publish
+	case loadErr != nil: // borrowers get the error; nothing to publish
+		call.err = loadErr
 	case c.closed:
 		call.err = errHistoricalDBCacheClosed
 	case !current:
 		// invalidated mid-load: this DB may map unlinked files, so only its borrowers get it.
 		db.retain(call.waiters)
-		call.db = db
+		call.db, call.err = db, nil
 	default:
 		db.retain(1 + call.waiters)
 		c.insert(version, db)
-		call.db = db
+		call.db, call.err = db, nil
 	}
 }
 

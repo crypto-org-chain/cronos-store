@@ -262,8 +262,12 @@ func (r borrowResult) mustDB(t *testing.T) *pinnedDB {
 	return r.db
 }
 
-// borrowAsync recovers a panic so a panicking loader fails only its own borrower's result.
 func borrowAsync(c *historicalDBCache, version int64, load func() (*memiavl.DB, error)) <-chan borrowResult {
+	return borrowPinnedAsync(c, version, pinLoad(load))
+}
+
+// borrowPinnedAsync recovers a panic so a panicking loader fails only its own borrower's result.
+func borrowPinnedAsync(c *historicalDBCache, version int64, load func() (*pinnedDB, error)) <-chan borrowResult {
 	ch := make(chan borrowResult, 1)
 	go func() {
 		var r borrowResult
@@ -271,7 +275,7 @@ func borrowAsync(c *historicalDBCache, version int64, load func() (*memiavl.DB, 
 			r.panicVal = recover()
 			ch <- r
 		}()
-		r.db, r.err = c.borrow(version, pinLoad(load))
+		r.db, r.err = c.borrow(version, load)
 	}()
 	return ch
 }
@@ -353,6 +357,60 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, db.release())
 			require.Equal(t, map[int64]int{version: 0}, cachedRefs(cache))
+		})
+	}
+}
+
+// A broken refcount panics under c.mu; the lock must still be released and joined waiters woken.
+func TestHistoricalDBCacheRefcountPanicReleasesLock(t *testing.T) {
+	const version = 1
+	testCases := []struct {
+		name    string
+		cached  bool // the zero-ref DB is already cached, so lookup panics; otherwise publish does
+		waiters int
+	}{
+		{"lookup of a cached DB", true, 0},
+		{"publish of a loaded DB", false, 2},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newHistoricalDBCache(2, log.NewNopLogger())
+			if tc.cached {
+				cache.entries = []historicalDBEntry{{version: version, db: &pinnedDB{}}}
+			}
+			unblock := make(chan struct{})
+			load := func() (*pinnedDB, error) {
+				<-unblock
+				return &pinnedDB{}, nil
+			}
+
+			owner := borrowPinnedAsync(cache, version, load)
+			var waiters []<-chan borrowResult
+			if !tc.cached {
+				var call *historicalDBLoad
+				require.Eventually(t, func() bool {
+					call = loadingCall(cache, version)
+					return call != nil
+				}, 10*time.Second, time.Millisecond, "the load never started")
+				for range tc.waiters {
+					waiters = append(waiters, borrowPinnedAsync(cache, version, load))
+				}
+				waitForWaiters(t, cache, call, tc.waiters)
+			}
+			close(unblock)
+
+			require.NotNil(t, (<-owner).panicVal)
+			for _, ch := range waiters {
+				select {
+				case r := <-ch:
+					require.Nil(t, r.db)
+					require.ErrorIs(t, r.err, errHistoricalDBLoadAborted)
+				case <-time.After(10 * time.Second):
+					t.Fatal("a waiter never woke after the publish panic")
+				}
+			}
+			require.True(t, cache.mu.TryLock(), "the panic left c.mu held")
+			cache.mu.Unlock()
 		})
 	}
 }
