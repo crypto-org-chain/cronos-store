@@ -56,31 +56,23 @@ func (s *ComparatorSuite) TestCompareTS() {
 		name     string
 		a, b     []byte
 		expected int
+		goOnly   bool // rocksdb never passes nil, so only the exported Go comparator handles it
 	}{
-		{"equal", tsBytes(7), tsBytes(7), 0},
-		{"smaller", tsBytes(1), tsBytes(2), -1},
-		{"little endian low byte carry", tsBytes(256), tsBytes(255), 1},
-		{"little endian high byte", tsBytes(1 << 56), tsBytes(1), 1},
-		{"unsigned max", tsBytes(math.MaxUint64), tsBytes(0), 1},
+		{"equal", tsBytes(7), tsBytes(7), 0, false},
+		{"smaller", tsBytes(1), tsBytes(2), -1, false},
+		{"little endian low byte carry", tsBytes(256), tsBytes(255), 1, false},
+		{"little endian high byte", tsBytes(1 << 56), tsBytes(1), 1, false},
+		{"unsigned max", tsBytes(math.MaxUint64), tsBytes(0), 1, false},
+		{"both nil", nil, nil, 0, true},
+		{"set after nil", tsBytes(0), nil, 1, true},
+		{"nil before set", nil, tsBytes(0), -1, true},
 	}
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
 			s.Require().Equal(tc.expected, sign(compareTS(tc.a, tc.b)), "go")
-			s.Require().Equal(tc.expected, sign(nativeCompareTS(tc.a, tc.b)), "native")
-		})
-	}
-	// Go only: the native comparator never receives nil from rocksdb and does not handle it.
-	for _, tc := range []struct {
-		name     string
-		a, b     []byte
-		expected int
-	}{
-		{"both nil", nil, nil, 0},
-		{"set after nil", tsBytes(0), nil, 1},
-		{"nil before set", nil, tsBytes(0), -1},
-	} {
-		s.Run(tc.name, func() {
-			s.Require().Equal(tc.expected, sign(compareTS(tc.a, tc.b)))
+			if !tc.goOnly {
+				s.Require().Equal(tc.expected, sign(nativeCompareTS(tc.a, tc.b)), "native")
+			}
 		})
 	}
 }
@@ -165,9 +157,9 @@ func (s *ComparatorSuite) TestOnDiskCompat() {
 	}
 	write := func(store Store, vs []int64) {
 		for _, v := range vs {
-			fullPool := v == versions[0]
+			firstVersion := v == versions[0]
 			keys := pool
-			if !fullPool {
+			if !firstVersion {
 				keys = make([][]byte, 300)
 				for i := range keys {
 					keys[i] = pool[r.Intn(poolSize)]
@@ -175,7 +167,7 @@ func (s *ComparatorSuite) TestOnDiskCompat() {
 			}
 			cs := make([]*types.StoreKVPair, len(keys))
 			for i, key := range keys {
-				cs[i] = &types.StoreKVPair{StoreKey: storeKey, Key: key, Value: []byte{byte(v), byte(i)}, Delete: !fullPool && r.Intn(5) == 0}
+				cs[i] = &types.StoreKVPair{StoreKey: storeKey, Key: key, Value: []byte{byte(v), byte(i)}, Delete: !firstVersion && r.Intn(5) == 0}
 			}
 			s.Require().NoError(store.PutAtVersion(v, cs))
 			s.Require().NoError(store.Flush())
@@ -254,7 +246,7 @@ func (s *ComparatorSuite) TestSSTWriterCompat() {
 			defer it.Close()
 			var got []string
 			for it.SeekToFirst(); it.Valid(); it.Next() {
-				// with iter_start_ts set, keys are internal keys (key | ts | seq and type)
+				// with iter_start_ts set, keys are internal keys (key | ts | 8-byte seq and type)
 				key := moveSliceToBytes(it.Key())
 				got = append(got, string(key[:len(key)-8]))
 			}
@@ -306,7 +298,7 @@ func setComparator(opts *grocksdb.Options, native bool) {
 	}
 }
 
-// dump records what a reader can observe: internal keys (key | ts | seq and type) and per-version store reads.
+// dump records what a reader can observe: internal keys (key | ts | 8-byte seq and type) and per-version store reads.
 func (s *ComparatorSuite) dump(db *grocksdb.DB, cf *grocksdb.ColumnFamilyHandle, storeKey string, pool [][]byte, versions []int64) []string {
 	var out []string
 	readOpts := newTSReadOptions(nil)

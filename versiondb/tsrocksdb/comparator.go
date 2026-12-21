@@ -33,7 +33,7 @@ static uint64_t vdb_decode_fixed64(const char* p) {
   return v;
 }
 
-// RocksDB passes only 8-byte timestamps, as its builtin asserts, so neither NULL nor length is checked.
+// Like the builtin, reads 8 bytes unchecked; RocksDB validates ReadOptions.timestamp but not iter_start_ts.
 static int vdb_compare_ts(void* state, const char* a, size_t alen, const char* b, size_t blen) {
   uint64_t x = vdb_decode_fixed64(a), y = vdb_decode_fixed64(b);
   return x < y ? -1 : (x > y ? 1 : 0);
