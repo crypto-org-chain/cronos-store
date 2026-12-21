@@ -1,6 +1,7 @@
 package tsrocksdb
 
 import (
+	"cmp"
 	"encoding/binary"
 	"math"
 	"math/rand"
@@ -30,16 +31,7 @@ func tsKey(key string, ts uint64) []byte {
 	return append([]byte(key), tsBytes(ts)...)
 }
 
-func sign(v int) int {
-	switch {
-	case v < 0:
-		return -1
-	case v > 0:
-		return 1
-	default:
-		return 0
-	}
-}
+func sign(v int) int { return cmp.Compare(v, 0) }
 
 func (s *ComparatorSuite) TestVersionDBOptsOwnNativeComparator() {
 	for _, sstFileWriter := range []bool{false, true} {
@@ -177,23 +169,19 @@ func (s *ComparatorSuite) TestOnDiskCompat() {
 	}
 
 	dir := s.T().TempDir()
-	db, cf := s.openWithComparator(dir, false)
+	db, cf, closeDB := openWithComparator(s.T(), dir, false)
 	write(NewStoreWithDB(db, cf), versions[:6])
 	written := s.dump(db, cf, storeKey, pool, versions)
-	cf.Destroy()
-	db.Close()
+	closeDB()
 
-	db, cf = s.openWithComparator(dir, true)
+	db, cf, closeDB = openWithComparator(s.T(), dir, true)
 	s.Require().Equal(written, s.dump(db, cf, storeKey, pool, versions), "native reading go-written files")
 	write(NewStoreWithDB(db, cf), versions[6:])
 	db.CompactRangeCF(cf, grocksdb.Range{})
 	written = s.dump(db, cf, storeKey, pool, versions)
-	cf.Destroy()
-	db.Close()
+	closeDB()
 
-	db, cf = s.openWithComparator(dir, false)
-	defer db.Close()
-	defer cf.Destroy()
+	db, cf, _ = openWithComparator(s.T(), dir, false)
 	s.Require().Equal(written, s.dump(db, cf, storeKey, pool, versions), "go reading native-written files")
 }
 
@@ -217,8 +205,11 @@ func (s *ComparatorSuite) TestSSTWriterCompat() {
 			keys = slices.CompactFunc(keys, func(a, b []byte) bool { return compare(a, b) == 0 })
 
 			writerOpts := NewVersionDBOpts(true)
+			defer writerOpts.Destroy()
 			setComparator(writerOpts, tc.nativeWriter)
-			writer := grocksdb.NewSSTFileWriter(grocksdb.NewDefaultEnvOptions(), writerOpts)
+			envOpts := grocksdb.NewDefaultEnvOptions()
+			defer envOpts.Destroy()
+			writer := grocksdb.NewSSTFileWriter(envOpts, writerOpts)
 			defer writer.Destroy()
 			dir := s.T().TempDir()
 			sstPath := filepath.Join(dir, "compat.sst")
@@ -236,10 +227,10 @@ func (s *ComparatorSuite) TestSSTWriterCompat() {
 			}
 			s.Require().NoError(writer.Finish())
 
-			db, cf := s.openWithComparator(filepath.Join(dir, "db"), tc.nativeDB)
-			defer db.Close()
-			defer cf.Destroy()
-			s.Require().NoError(db.IngestExternalFileCF(cf, []string{sstPath}, grocksdb.NewDefaultIngestExternalFileOptions()))
+			db, cf, _ := openWithComparator(s.T(), filepath.Join(dir, "db"), tc.nativeDB)
+			ingestOpts := grocksdb.NewDefaultIngestExternalFileOptions()
+			defer ingestOpts.Destroy()
+			s.Require().NoError(db.IngestExternalFileCF(cf, []string{sstPath}, ingestOpts))
 
 			readOpts := newTSReadOptions(nil)
 			defer readOpts.Destroy()
@@ -258,7 +249,9 @@ func (s *ComparatorSuite) TestSSTWriterCompat() {
 	}
 }
 
-func (s *ComparatorSuite) openWithComparator(dir string, native bool) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle) {
+// openWithComparator closes the db and frees its options when the test ends, even if it fails; closeDB closes the db earlier.
+func openWithComparator(tb testing.TB, dir string, native bool) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, func()) {
+	tb.Helper()
 	opts := grocksdb.NewDefaultOptions()
 	opts.SetCreateIfMissing(true)
 	opts.SetCreateIfMissingColumnFamilies(true)
@@ -267,8 +260,26 @@ func (s *ComparatorSuite) openWithComparator(dir string, native bool) (*grocksdb
 	db, cfs, err := grocksdb.OpenDbColumnFamilies(
 		opts, dir, []string{defaultCFName, VersionDBCFName}, []*grocksdb.Options{opts, cfOpts},
 	)
-	s.Require().NoError(err)
-	return db, cfs[1]
+	if err != nil {
+		cfOpts.Destroy()
+		opts.Destroy()
+		tb.Fatal(err)
+	}
+	closed := false
+	closeDB := func() {
+		if closed {
+			return
+		}
+		closed = true
+		cfs[1].Destroy()
+		db.Close()
+	}
+	tb.Cleanup(func() {
+		closeDB()
+		cfOpts.Destroy()
+		opts.Destroy()
+	})
+	return db, cfs[1], closeDB
 }
 
 // setComparator is explicit for both kinds so the native side is tested whichever one NewVersionDBOpts installs.
@@ -287,11 +298,11 @@ func (s *ComparatorSuite) dump(db *grocksdb.DB, cf *grocksdb.ColumnFamilyHandle,
 	defer readOpts.Destroy()
 	readOpts.SetIterStartTimestamp(tsBytes(0))
 	it := db.NewIteratorCF(readOpts, cf)
+	defer it.Close()
 	for it.SeekToFirst(); it.Valid(); it.Next() {
 		out = append(out, "raw "+string(moveSliceToBytes(it.Key()))+" "+string(moveSliceToBytes(it.Timestamp()))+" "+string(moveSliceToBytes(it.Value())))
 	}
 	s.Require().NoError(it.Err())
-	it.Close()
 
 	store := NewStoreWithDB(db, cf)
 	for _, v := range append([]*int64{nil}, ptrs(versions)...) {
