@@ -67,7 +67,7 @@ func (c *historicalDBCache) lookup(version int64) *pinnedDB {
 
 // borrow returns version's DB with a reference the caller must release, loading it
 // if it is not cached. Concurrent misses for one version share a single load.
-// load returns a DB holding one reference, which the cache takes over.
+// load returns a DB holding one reference, which goes to the first borrower; the cache adds its own when it lists the DB.
 func (c *historicalDBCache) borrow(version int64, load func() (*pinnedDB, error)) (*pinnedDB, error) {
 	c.mu.Lock()
 	if c.closed {
@@ -140,7 +140,7 @@ func (c *historicalDBCache) insert(version int64, db *pinnedDB) {
 		c.entries = c.entries[:len(c.entries)-1]
 		_ = oldest.db.release() // borrowers still holding it keep it open
 	}
-	c.entries = append([]historicalDBEntry{{version, db}}, c.entries...)
+	c.entries = append([]historicalDBEntry{{version: version, db: db}}, c.entries...)
 }
 
 func (c *historicalDBCache) close() error {

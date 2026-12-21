@@ -65,17 +65,7 @@ func TestHistoricalDBCacheReuse(t *testing.T) {
 		require.NoError(t, e.release())
 	}
 
-	// Entry should still be in the cache, held only by the cache.
-	cache.mu.Lock()
-	found := false
-	for _, e := range cache.entries {
-		if e.version == targetVersion {
-			found = true
-			require.EqualValues(t, 1, e.db.refs.Load(), "only the cache holds it")
-		}
-	}
-	cache.mu.Unlock()
-	require.True(t, found, "entry should still be in cache after all releases")
+	require.Equal(t, map[int64]int{targetVersion: 0}, cachedRefs(cache), "entry should stay cached, unborrowed, after all releases")
 }
 
 // TestHistoricalDBCacheEviction verifies that when more than maxSize distinct
@@ -106,23 +96,9 @@ func TestHistoricalDBCacheEviction(t *testing.T) {
 
 	// After loading numVersions entries into a cache of maxSize, only the most
 	// recently used maxSize entries should remain.
-	smallCache.mu.Lock()
-	cacheLen := len(smallCache.entries)
-	cachedVersions := make(map[int64]bool)
-	for _, e := range smallCache.entries {
-		cachedVersions[e.version] = true
-	}
-	smallCache.mu.Unlock()
-
-	require.Equal(t, maxSize, cacheLen, "cache should hold exactly maxSize entries")
-
-	// The oldest entries (versions[0] and versions[1]) should have been evicted.
-	for i := 0; i < numVersions-maxSize; i++ {
-		require.False(t, cachedVersions[versions[i]], "oldest versions should be evicted")
-	}
-	// The newest entries should remain.
-	for i := numVersions - maxSize; i < numVersions; i++ {
-		require.True(t, cachedVersions[versions[i]], "newest versions should be cached")
+	require.Equal(t, []int64{versions[3], versions[2]}, cachedVersions(smallCache), "only the newest maxSize versions stay cached")
+	for _, evicted := range entries[:numVersions-maxSize] {
+		require.Empty(t, evicted.db.Trees(), "an evicted unborrowed DB must be closed")
 	}
 
 	// Close the small cache (not the store's).

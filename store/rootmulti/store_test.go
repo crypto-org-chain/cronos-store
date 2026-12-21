@@ -1183,6 +1183,10 @@ func TestReadPathsReleasePinnedDBs(t *testing.T) {
 	require.Len(t, rs.historicalDBCache.entries, cached)
 }
 
+func TestPinnedDBReleasePastZeroPanics(t *testing.T) {
+	require.Panics(t, func() { _ = (&pinnedDB{}).release() })
+}
+
 func TestAcquireQuerySnapshotSkipsReleasedSnapshot(t *testing.T) {
 	rs := NewStore(t.TempDir(), log.NewNopLogger(), false, false, TestAppChainID)
 	// a reader can load a snapshot from the slot just as its last reference goes.

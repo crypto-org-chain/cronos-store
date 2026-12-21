@@ -388,7 +388,7 @@ func (rs *Store) openVersion(version int64) (versionView, error) {
 	}
 	latest := snap.commitInfo.Version
 	if version == 0 || version == latest {
-		return versionView{&snap.pinnedDB, snap.stores}, nil
+		return versionView{pinnedDB: &snap.pinnedDB, mounted: snap.stores}, nil
 	}
 	mounted, earliest := snap.stores, rs.earliestVersion(snap.db)
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
@@ -410,7 +410,7 @@ func (rs *Store) openVersion(version int64) (versionView, error) {
 	if err != nil {
 		return versionView{}, err
 	}
-	return versionView{pinned, mounted}, nil
+	return versionView{pinnedDB: pinned, mounted: mounted}, nil
 }
 
 // GetStore Implements interface MultiStore
@@ -859,7 +859,7 @@ func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 	}
 	defer func() {
 		if err := view.release(); err != nil {
-			rs.logger.Error("failed to close query snapshot", "err", err)
+			rs.logger.Error("failed to close the queried DB", "err", err)
 		}
 	}()
 
