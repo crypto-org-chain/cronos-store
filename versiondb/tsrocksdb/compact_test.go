@@ -47,9 +47,7 @@ func (s *CompactSuite) writeHistory(dir string) {
 	var ts [TimestampSize]byte
 	for start := 0; start < historyKeys; start += historyKeys / 3 {
 		sstPath := filepath.Join(s.T().TempDir(), fmt.Sprintf("history-%d.sst", start))
-		envOpts := grocksdb.NewDefaultEnvOptions()
-		opts := NewVersionDBOpts(true)
-		w := grocksdb.NewSSTFileWriter(envOpts, opts)
+		w := newTestSSTWriter(s.T())
 		s.Require().NoError(w.Open(sstPath))
 		for i := start; i < min(start+historyKeys/3, historyKeys); i++ {
 			key := prependStoreKey(testStoreKey, historyKey(i))
@@ -64,10 +62,6 @@ func (s *CompactSuite) writeHistory(dir string) {
 			}
 		}
 		s.Require().NoError(w.Finish())
-		// destroy the writer before opts: it keeps a raw pointer to the comparator opts owns
-		w.Destroy()
-		opts.Destroy()
-		envOpts.Destroy()
 		sstPaths = append(sstPaths, sstPath)
 	}
 

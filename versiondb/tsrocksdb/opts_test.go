@@ -69,8 +69,11 @@ func (s *OptsSuite) TestBlockTableOptionsOutliveHandles() {
 			db, cfHandle, err := tc.open(dir)
 			s.Require().NoError(err)
 			defer db.Close()
+			defer cfHandle.Destroy()
+			readOpts := newTSReadOptions(nil)
+			defer readOpts.Destroy()
 
-			got, err := db.GetCF(newTSReadOptions(nil), cfHandle, prependStoreKey(testStoreKey, key))
+			got, err := db.GetCF(readOpts, cfHandle, prependStoreKey(testStoreKey, key))
 			s.Require().NoError(err)
 			defer got.Free()
 			s.Require().Equal(value, got.Data())
@@ -101,13 +104,7 @@ func (s *OptsSuite) ingest(dir string, key, value []byte) {
 	var ts [TimestampSize]byte
 	binary.LittleEndian.PutUint64(ts[:], 1)
 	sstPath := filepath.Join(s.T().TempDir(), "versiondb.sst")
-	// destroy the writer before opts: it keeps a raw pointer to the comparator opts owns
-	envOpts := grocksdb.NewDefaultEnvOptions()
-	defer envOpts.Destroy()
-	opts := NewVersionDBOpts(true)
-	defer opts.Destroy()
-	w := grocksdb.NewSSTFileWriter(envOpts, opts)
-	defer w.Destroy()
+	w := newTestSSTWriter(s.T())
 	s.Require().NoError(w.Open(sstPath))
 	s.Require().NoError(w.PutWithTS(prependStoreKey(testStoreKey, key), ts[:], value))
 	s.Require().NoError(w.Finish())
@@ -118,4 +115,18 @@ func (s *OptsSuite) ingest(dir string, key, value []byte) {
 	defer ingestOpts.Destroy()
 	s.Require().NoError(store.db.IngestExternalFileCF(store.cfHandle, []string{sstPath}, ingestOpts))
 	s.Require().NoError(store.Close())
+}
+
+func newTestSSTWriter(t *testing.T) *grocksdb.SSTFileWriter {
+	t.Helper()
+	envOpts := grocksdb.NewDefaultEnvOptions()
+	opts := NewVersionDBOpts(true)
+	w := grocksdb.NewSSTFileWriter(envOpts, opts)
+	t.Cleanup(func() {
+		// destroy the writer before opts: it keeps a raw pointer to the comparator opts owns
+		w.Destroy()
+		opts.Destroy()
+		envOpts.Destroy()
+	})
+	return w
 }
