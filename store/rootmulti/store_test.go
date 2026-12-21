@@ -530,9 +530,9 @@ func TestHistoricalDBCacheReuse(t *testing.T) {
 
 	// Borrow the entry multiple times.
 	const borrowTimes = 5
-	entries := make([]*historicalDBEntry, borrowTimes)
+	entries := make([]*pinnedDB, borrowTimes)
 	for i := 0; i < borrowTimes; i++ {
-		entry, err := cache.borrow(targetVersion, loadFn)
+		entry, err := cache.borrow(targetVersion, pinLoad(loadFn))
 		require.NoError(t, err)
 		entries[i] = entry
 	}
@@ -547,17 +547,16 @@ func TestHistoricalDBCacheReuse(t *testing.T) {
 
 	// Release all borrows.
 	for _, e := range entries {
-		cache.release(e)
+		require.NoError(t, e.release())
 	}
 
-	// Entry should still be in the cache (not evicted) with refs==0.
+	// Entry should still be in the cache, held only by the cache.
 	cache.mu.Lock()
 	found := false
 	for _, e := range cache.entries {
 		if e.version == targetVersion {
 			found = true
-			require.Equal(t, 0, e.refs)
-			require.False(t, e.evicted)
+			require.EqualValues(t, 1, e.db.refs.Load(), "only the cache holds it")
 		}
 	}
 	cache.mu.Unlock()
@@ -576,18 +575,18 @@ func TestHistoricalDBCacheEviction(t *testing.T) {
 	smallCache := newHistoricalDBCache(maxSize)
 
 	// Track the entries we borrow.
-	entries := make([]*historicalDBEntry, numVersions)
+	entries := make([]*pinnedDB, numVersions)
 	for i, v := range versions {
-		entry, err := smallCache.borrow(v, func() (*memiavl.DB, error) {
+		entry, err := smallCache.borrow(v, pinLoad(func() (*memiavl.DB, error) {
 			opts := store.opts
 			opts.TargetVersion = uint32(v)
 			opts.ReadOnly = true
 			return memiavl.Load(store.dir, opts, store.chainId)
-		})
+		}))
 		require.NoError(t, err)
 		entries[i] = entry
 		// Release immediately so refs drop to 0.
-		smallCache.release(entry)
+		require.NoError(t, entry.release())
 	}
 
 	// After loading numVersions entries into a cache of maxSize, only the most
@@ -624,7 +623,11 @@ func TestHistoricalDBCacheConcurrent(t *testing.T) {
 
 	cache := newHistoricalDBCache(3) // smaller than numVersions to force evictions
 
-	var wg sync.WaitGroup
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		borrowed = make(map[*pinnedDB]struct{})
+	)
 	const goroutines = 10
 
 	for i := 0; i < goroutines; i++ {
@@ -632,29 +635,33 @@ func TestHistoricalDBCacheConcurrent(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			v := versions[i%numVersions]
-			entry, err := cache.borrow(v, func() (*memiavl.DB, error) {
+			entry, err := cache.borrow(v, pinLoad(func() (*memiavl.DB, error) {
 				opts := store.opts
 				opts.TargetVersion = uint32(v)
 				opts.ReadOnly = true
 				return memiavl.Load(store.dir, opts, store.chainId)
-			})
-			if err != nil {
-				t.Errorf("borrow version %d: %v", v, err)
+			}))
+			if !assert.NoError(t, err, "borrow version %d", v) {
 				return
 			}
-			if entry.db == nil {
-				t.Errorf("borrow version %d: got nil db", v)
-				cache.release(entry)
-				return
-			}
-			cache.release(entry)
+			mu.Lock()
+			borrowed[entry] = struct{}{}
+			mu.Unlock()
+			assert.NoError(t, entry.release())
 		}(i)
 	}
 
 	wg.Wait()
 
-	// Clean up the cache created for this test.
+	refs := cachedRefs(cache)
+	require.LessOrEqual(t, len(refs), cache.maxSize)
+	for v, n := range refs {
+		require.Zero(t, n, "version %d is still borrowed", v)
+	}
 	require.NoError(t, cache.close())
+	for db := range borrowed {
+		require.Zero(t, db.refs.Load(), "every DB the cache handed out must be closed once it is drained")
+	}
 }
 
 // newLoadedStore mounts testStoreName and closes the store at cleanup.
@@ -706,10 +713,10 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 			return loadAtVersion(store.dir, store.opts, store.chainId, targetVersion)
 		}
 	}
-	borrowAsync := func(load func() (*memiavl.DB, error)) <-chan *historicalDBEntry {
-		ch := make(chan *historicalDBEntry, 1)
+	borrowAsync := func(load func() (*memiavl.DB, error)) <-chan *pinnedDB {
+		ch := make(chan *pinnedDB, 1)
 		go func() {
-			e, err := cache.borrow(targetVersion, load)
+			e, err := cache.borrow(targetVersion, pinLoad(load))
 			assert.NoError(t, err)
 			ch <- e
 		}()
@@ -719,7 +726,7 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 	const staleBorrowers = 3
 	unblockStale := make(chan struct{})
 	staleLoad := blockedLoad(unblockStale)
-	stale := make([]<-chan *historicalDBEntry, staleBorrowers)
+	stale := make([]<-chan *pinnedDB, staleBorrowers)
 	for i := range stale {
 		stale[i] = borrowAsync(staleLoad)
 	}
@@ -731,13 +738,13 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 	require.NoError(t, cache.invalidate())
 
 	unblockFresh := make(chan struct{})
-	fresh := []<-chan *historicalDBEntry{borrowAsync(blockedLoad(unblockFresh))}
+	fresh := []<-chan *pinnedDB{borrowAsync(blockedLoad(unblockFresh))}
 	require.Eventually(t, func() bool { c := loadingCall(cache, targetVersion); return c != nil && c != staleCall }, 10*time.Second, time.Millisecond,
 		"a borrower after invalidate joined the load over the old directory")
 	freshCall := loadingCall(cache, targetVersion)
 
 	close(unblockStale)
-	var racing *historicalDBEntry
+	var racing *pinnedDB
 	for i, ch := range stale {
 		e := <-ch
 		if i == 0 {
@@ -745,7 +752,7 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 		}
 		require.Same(t, racing, e)
 	}
-	require.Equal(t, staleBorrowers, racing.refs)
+	require.EqualValues(t, staleBorrowers, racing.refs.Load())
 	require.Empty(t, cachedRefs(cache))
 	require.Same(t, freshCall, loadingCall(cache, targetVersion), "the stale load must not drop the fresh one")
 
@@ -758,13 +765,13 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 	require.Equal(t, map[int64]int{targetVersion: 2}, cachedRefs(cache), "only the fresh load is cached")
 
 	for range staleBorrowers - 1 {
-		cache.release(racing)
+		require.NoError(t, racing.release())
 		require.NotEmpty(t, racing.db.Trees(), "the uncached DB must stay open while borrowed")
 	}
-	cache.release(racing)
+	require.NoError(t, racing.release())
 	require.Empty(t, racing.db.Trees(), "the uncached DB must be closed on its last release")
-	cache.release(freshEntry)
-	cache.release(freshEntry)
+	require.NoError(t, freshEntry.release())
+	require.NoError(t, freshEntry.release())
 	require.Empty(t, cache.loadSem)
 }
 
@@ -773,7 +780,7 @@ func cachedRefs(c *historicalDBCache) map[int64]int {
 	defer c.mu.Unlock()
 	refs := make(map[int64]int, len(c.entries))
 	for _, e := range c.entries {
-		refs[e.version] = e.refs
+		refs[e.version] = int(e.db.refs.Load()) - 1 // exclude the cache's own reference
 	}
 	return refs
 }
@@ -834,8 +841,16 @@ func TestCacheMultiStoreWithVersionCloser(t *testing.T) {
 	require.Nil(t, cms2.GetKVStore(key).Get([]byte("k2")))
 	require.Equal(t, []byte("v"), cms2.GetKVStore(key).Get([]byte("k")))
 
+	rs.historicalDBCache.mu.Lock()
+	held := rs.historicalDBCache.entries[0].db
+	rs.historicalDBCache.mu.Unlock()
+	require.NoError(t, rs.LoadLatestVersion())
+	require.Empty(t, cachedRefs(rs.historicalDBCache), "a reload must drop the cached DB")
+	require.Equal(t, []byte("v"), cms2.GetKVStore(key).Get([]byte("k")), "a store borrowed before the reload must stay readable")
+
 	require.NoError(t, cms2.(io.Closer).Close())
-	require.Equal(t, map[int64]int{1: 0}, cachedRefs(rs.historicalDBCache))
+	require.Zero(t, held.refs.Load())
+	require.Empty(t, held.db.Trees(), "the last close after a reload must close the DB")
 }
 
 // Concurrent misses for one version must share a single load and see its
@@ -880,13 +895,13 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 				return db, err
 			}
 
-			entries := make([]*historicalDBEntry, borrowers)
+			entries := make([]*pinnedDB, borrowers)
 			errs := make([]error, borrowers)
 			var wg sync.WaitGroup
 			for i := range borrowers {
 				wg.Go(func() {
 					defer func() { _ = recover() }() // the loader re-panics in the panic case
-					entries[i], errs[i] = cache.borrow(version, load)
+					entries[i], errs[i] = cache.borrow(version, pinLoad(load))
 				})
 			}
 
@@ -905,7 +920,7 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 				if tc.wantErr == nil {
 					require.NoError(t, errs[i])
 					require.Same(t, entries[0], entries[i])
-					cache.release(entries[i])
+					require.NoError(t, entries[i].release())
 				} else if errs[i] != nil {
 					require.ErrorIs(t, errs[i], tc.wantErr)
 					failed++
@@ -923,9 +938,9 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 				return
 			}
 
-			entry, err := cache.borrow(version, loadOK)
+			entry, err := cache.borrow(version, pinLoad(loadOK))
 			require.NoError(t, err)
-			cache.release(entry)
+			require.NoError(t, entry.release())
 		})
 	}
 }
@@ -1310,7 +1325,7 @@ func TestHistoricalQueryResultSurvivesCacheEviction(t *testing.T) {
 	require.NotNil(t, res0.ProofOps)
 	require.NotEmpty(t, res0.ProofOps.Ops)
 
-	// the last of these evicts version[0]'s entry with refs==0, closing it synchronously
+	// the last of these evicts version[0]'s unborrowed entry, closing it synchronously
 	for i := 1; i <= defaultHistoricalDBCacheSize; i++ {
 		_, err := store.Query(&types.RequestQuery{Path: path, Data: []byte("k"), Height: versions[i], Prove: true})
 		require.NoError(t, err)
@@ -1330,6 +1345,16 @@ func TestHistoricalQueryResultSurvivesCacheEviction(t *testing.T) {
 	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 	require.Equal(t, values[0], res0.Value)
 	require.NotEmpty(t, res0.ProofOps.Ops)
+}
+
+func pinLoad(load func() (*memiavl.DB, error)) func() (*pinnedDB, error) {
+	return func() (*pinnedDB, error) {
+		db, err := load()
+		if err != nil {
+			return nil, err
+		}
+		return newPinnedDB(db, nil), nil
+	}
 }
 
 func TestCacheMultiStoreWithVersionHistoricalHeightSkipsDeletedStore(t *testing.T) {
