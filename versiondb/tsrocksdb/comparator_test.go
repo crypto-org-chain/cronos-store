@@ -56,7 +56,7 @@ func (s *ComparatorSuite) TestCompareTS() {
 		name     string
 		a, b     []byte
 		expected int
-		goOnly   bool // rocksdb never passes nil, so only the exported Go comparator handles it
+		goOnly   bool // RocksDB never passes nil; nil sorts first only for direct callers of the Go comparator
 	}{
 		{"equal", tsBytes(7), tsBytes(7), 0, false},
 		{"smaller", tsBytes(1), tsBytes(2), -1, false},
