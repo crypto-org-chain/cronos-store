@@ -791,15 +791,18 @@ func borrowAsync(c *historicalDBCache, version int64, load func() (*memiavl.DB, 
 	return ch
 }
 
-// borrowJoined starts n borrowers and returns once one is loading and the rest wait on its load.
+// borrowJoined starts n borrowers on a blocking load and returns once one is loading and the rest wait on it.
 func borrowJoined(t *testing.T, c *historicalDBCache, version int64, n int, load func() (*memiavl.DB, error)) ([]<-chan borrowResult, *historicalDBLoad) {
 	t.Helper()
 	pending := make([]<-chan borrowResult, n)
 	for i := range pending {
 		pending[i] = borrowAsync(c, version, load)
 	}
-	require.Eventually(t, func() bool { return loadingCall(c, version) != nil }, 10*time.Second, time.Millisecond)
-	call := loadingCall(c, version)
+	var call *historicalDBLoad
+	require.Eventually(t, func() bool {
+		call = loadingCall(c, version)
+		return call != nil
+	}, 10*time.Second, time.Millisecond, "no borrower started the load")
 	waitForWaiters(t, c, call, n-1)
 	return pending, call
 }
