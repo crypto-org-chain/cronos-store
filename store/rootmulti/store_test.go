@@ -530,22 +530,22 @@ func TestHistoricalDBCacheReuse(t *testing.T) {
 
 	// Borrow the entry multiple times.
 	const borrowTimes = 5
-	entries := make([]*pinnedDB, borrowTimes)
+	dbs := make([]*pinnedDB, borrowTimes)
 	for i := 0; i < borrowTimes; i++ {
 		entry, err := cache.borrow(targetVersion, pinLoad(loadFn))
 		require.NoError(t, err)
-		entries[i] = entry
+		dbs[i] = entry
 	}
 
 	for i := 1; i < borrowTimes; i++ {
-		require.Same(t, entries[0], entries[i], "all borrows should return same entry")
+		require.Same(t, dbs[0], dbs[i], "all borrows should return same DB")
 	}
 
 	// Load should have been called only once (subsequent borrows hit the cache).
 	require.Equal(t, int32(1), atomic.LoadInt32(&loadCount), "memiavl.Load should be called only once")
 
 	// Release all borrows.
-	for _, e := range entries {
+	for _, e := range dbs {
 		require.NoError(t, e.release())
 	}
 
@@ -719,9 +719,9 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 	freshWaiter := borrowAsync(cache, targetVersion, gatedLoad(unblockFresh, loadOK))
 	waitForWaiters(t, cache, freshCall, 1)
 	close(unblockFresh)
-	freshEntry := (<-fresh).mustDB(t)
-	require.Same(t, freshEntry, (<-freshWaiter).mustDB(t))
-	require.NotSame(t, freshEntry, racing)
+	freshDB := (<-fresh).mustDB(t)
+	require.Same(t, freshDB, (<-freshWaiter).mustDB(t))
+	require.NotSame(t, freshDB, racing)
 	require.Equal(t, map[int64]int{targetVersion: 2}, cachedRefs(cache), "only the fresh load is cached")
 
 	for range staleBorrowers - 1 {
@@ -730,8 +730,8 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 	}
 	require.NoError(t, racing.release())
 	require.Empty(t, racing.db.Trees(), "the uncached DB must be closed on its last release")
-	require.NoError(t, freshEntry.release())
-	require.NoError(t, freshEntry.release())
+	require.NoError(t, freshDB.release())
+	require.NoError(t, freshDB.release())
 	require.Empty(t, cache.loadSem)
 }
 
@@ -1287,7 +1287,7 @@ func TestQuerySnapshotFollowsZeroCopy(t *testing.T) {
 			rs.Commit()
 
 			snap := rs.acquireQuerySnapshot()
-			defer snap.releaseLogged(rs.logger)
+			t.Cleanup(func() { require.NoError(t, snap.release()) })
 			tree := snap.db.TreeByName(testStoreName)
 			k := []byte("k")
 			var got []byte
@@ -1738,8 +1738,19 @@ func TestReadPathsReleasePinnedDBs(t *testing.T) {
 	require.Len(t, rs.historicalDBCache.entries, cached)
 }
 
-func TestPinnedDBReleasePastZeroPanics(t *testing.T) {
-	require.Panics(t, func() { _ = (&pinnedDB{}).release() })
+func TestPinnedDBRefMisusePanics(t *testing.T) {
+	testCases := []struct {
+		name string
+		use  func(p *pinnedDB)
+	}{
+		{"release past zero", func(p *pinnedDB) { _ = p.release() }},
+		{"retain at zero", func(p *pinnedDB) { p.retain(1) }},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Panics(t, func() { tc.use(&pinnedDB{}) })
+		})
+	}
 }
 
 func TestAcquireQuerySnapshotSkipsReleasedSnapshot(t *testing.T) {

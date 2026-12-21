@@ -132,10 +132,10 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 			call.err = errHistoricalDBCacheClosed
 		case !current:
 			// invalidated mid-load: this DB may map unlinked files, so only its borrowers get it.
-			db.retain(int64(call.waiters))
+			db.retain(call.waiters)
 			call.db = db
 		default:
-			db.retain(int64(1 + call.waiters))
+			db.retain(1 + call.waiters)
 			c.insert(version, db)
 			call.db = db
 		}
@@ -164,8 +164,7 @@ func (c *historicalDBCache) insert(version int64, db *pinnedDB) {
 	c.entries = append([]historicalDBEntry{{version: version, db: db}}, c.entries...)
 }
 
-// close drains the cache; entries still borrowed are closed by release() once
-// their last borrower is done.
+// close drains the cache and rejects later borrows.
 func (c *historicalDBCache) close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -248,9 +247,11 @@ func (p *pinnedDB) tryAcquire() bool {
 	return false
 }
 
-// retain adds n references; the caller must hold one, so the count can't be at zero.
-func (p *pinnedDB) retain(n int64) {
-	p.refs.Add(n)
+// retain adds n references for a caller that already holds one; a closed DB can't be revived.
+func (p *pinnedDB) retain(n int) {
+	if prev := p.refs.Add(int64(n)) - int64(n); prev <= 0 {
+		panic(fmt.Sprintf("pinnedDB: retain with refs=%d", prev))
+	}
 }
 
 func (p *pinnedDB) release() error {
@@ -266,7 +267,7 @@ func (p *pinnedDB) release() error {
 // releaseLogged is release for callers that can't act on a close error.
 func (p *pinnedDB) releaseLogged(logger log.Logger) {
 	if err := p.release(); err != nil {
-		logger.Error("failed to close read-only DB", "err", err)
+		logger.Error("failed to close read-only DB", "version", p.commitInfo.GetVersion(), "err", err)
 	}
 }
 
