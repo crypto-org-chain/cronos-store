@@ -27,6 +27,7 @@ func (s *IngestVersionDBSSTCmdSuite) TestIngestVersionDBSSTCmd() {
 	}{
 		{name: "copies sst files by default", expFileKept: true},
 		{name: "moves sst files", args: []string{"--" + flagMoveFiles}},
+		{name: "sets the latest version on a fresh db", args: []string{"--" + flagMaximumVersion, "5"}, expLatest: 5, expFileKept: true},
 		{name: "raises the latest version", latestVersion: 3, args: []string{"--" + flagMaximumVersion, "5"}, expLatest: 5, expFileKept: true},
 		{name: "keeps a higher latest version", latestVersion: 3, args: []string{"--" + flagMaximumVersion, "2"}, expLatest: 3, expFileKept: true},
 	}
