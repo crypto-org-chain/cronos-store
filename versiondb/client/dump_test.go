@@ -32,7 +32,6 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 		},
 		3: {{StoreKey: testStoreKey, Key: []byte("a"), Value: []byte("a3")}},
 	}
-	// writes at a version only, older writes still visible through the iterator are skipped
 	expDumps := map[string]map[int64][]*iavl.KVPair{
 		testStoreKey: {
 			0: nil,
@@ -50,6 +49,7 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 
 	testCases := []struct {
 		name        string
+		missingDB   bool
 		args        []string
 		expVersions []int64
 		expErrMsg   string
@@ -69,6 +69,16 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			expErrMsg: "invalid version range",
 		},
 		{
+			name:      "negative start version",
+			args:      []string{"--" + flagStartVersion, "-1"},
+			expErrMsg: "invalid start version",
+		},
+		{
+			name:      "missing db is not created",
+			missingDB: true,
+			expErrMsg: "No such file or directory",
+		},
+		{
 			name:      "start beyond the latest version",
 			args:      []string{"--" + flagStartVersion, "5"},
 			expErrMsg: "invalid version range",
@@ -80,18 +90,24 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			dir := filepath.Join(s.T().TempDir(), "versiondb")
 			outDir := filepath.Join(s.T().TempDir(), "out")
 
-			store, err := tsrocksdb.NewStore(dir)
-			s.Require().NoError(err)
-			for version := int64(1); version <= 3; version++ {
-				s.Require().NoError(store.PutAtVersion(version, changeSets[version]))
+			if !tc.missingDB {
+				store, err := tsrocksdb.NewStore(dir)
+				s.Require().NoError(err)
+				for version := int64(1); version <= 3; version++ {
+					s.Require().NoError(store.PutAtVersion(version, changeSets[version]))
+				}
+				s.Require().NoError(store.Close())
 			}
-			s.Require().NoError(store.Close())
 
 			cmd := DumpVersionDBChangeSetCmd([]string{testStoreKey, testOtherStoreKey})
 			cmd.SetArgs(append([]string{dir, outDir}, tc.args...))
-			err = cmd.Execute()
+			err := cmd.Execute()
 			if tc.expErrMsg != "" {
 				s.Require().ErrorContains(err, tc.expErrMsg)
+				s.Require().NoDirExists(outDir)
+				if tc.missingDB {
+					s.Require().NoDirExists(dir)
+				}
 				return
 			}
 			s.Require().NoError(err)

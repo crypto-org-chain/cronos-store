@@ -523,10 +523,11 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			versionDB, err := tsrocksdb.NewStore(dir)
+			db, cfHandle, err := tsrocksdb.OpenVersionDBForReadOnly(dir, false)
 			if err != nil {
 				return err
 			}
+			versionDB := tsrocksdb.NewStoreWithDB(db, cfHandle)
 			defer versionDB.Close()
 
 			if endVersion == 0 {
@@ -536,6 +537,9 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 				}
 				endVersion = latestVersion + 1
 				fmt.Println("end version not specified, default to latest version + 1,", endVersion)
+			}
+			if startVersion < 0 {
+				return fmt.Errorf("invalid start version: %d", startVersion)
 			}
 			if endVersion <= startVersion {
 				return fmt.Errorf("invalid version range: %d >= %d", startVersion, endVersion)
@@ -547,45 +551,9 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 
 			for _, storeKey := range defaultStores {
 				for version := startVersion; version < endVersion; version++ {
-					it, err := versionDB.IteratorAtVersion(storeKey, nil, nil, &version)
-					if err != nil {
-						return err
-					}
-
 					fmt.Printf("begin dumping versiondb changeset %s at version %d\n", storeKey, version)
 					kvsFile := filepath.Join(outDir, fmt.Sprintf("%s-%d", storeKey, version))
-					fpKvs, err := createFile(kvsFile)
-					if err != nil {
-						return err
-					}
-					kvsWriter := bufio.NewWriter(fpKvs)
-
-					var pairs []*iavl.KVPair
-					for ; it.Valid(); it.Next() {
-						if binary.LittleEndian.Uint64(it.Timestamp()) != uint64(version) {
-							continue
-						}
-						key := make([]byte, len(it.Key()))
-						copy(key, it.Key())
-						value := make([]byte, len(it.Value()))
-						copy(value, it.Value())
-						pair := &iavl.KVPair{Key: key, Value: value}
-						pairs = append(pairs, pair)
-					}
-					if err := it.Close(); err != nil {
-						return err
-					}
-					changeset := &iavl.ChangeSet{Pairs: pairs}
-					err = WriteChangeSet(kvsWriter, version, changeset)
-					if err != nil {
-						return err
-					}
-					err = kvsWriter.Flush()
-					if err != nil {
-						return err
-					}
-					err = fpKvs.Close()
-					if err != nil {
+					if err := dumpVersionDBChangeSet(versionDB, storeKey, version, kvsFile); err != nil {
 						return err
 					}
 					fmt.Printf("finish dumping versiondb changeset %s at version %d\n", storeKey, version)
@@ -597,4 +565,45 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 	cmd.Flags().Int64(flagStartVersion, 0, "The start version")
 	cmd.Flags().Int64(flagEndVersion, 0, "The end version, exclusive, default to latestVersion+1")
 	return cmd
+}
+
+// dumpVersionDBChangeSet writes the pairs written exactly at version; older pairs the iterator still sees are skipped.
+func dumpVersionDBChangeSet(versionDB tsrocksdb.Store, storeKey string, version int64, outputFile string) (returnErr error) {
+	it, err := versionDB.IteratorAtVersion(storeKey, nil, nil, &version)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := it.Close(); returnErr == nil {
+			returnErr = err
+		}
+	}()
+
+	var pairs []*iavl.KVPair
+	for ; it.Valid(); it.Next() {
+		if binary.LittleEndian.Uint64(it.Timestamp()) != uint64(version) {
+			continue
+		}
+		key := make([]byte, len(it.Key()))
+		copy(key, it.Key())
+		value := make([]byte, len(it.Value()))
+		copy(value, it.Value())
+		pairs = append(pairs, &iavl.KVPair{Key: key, Value: value})
+	}
+
+	fp, err := createFile(outputFile)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := fp.Close(); returnErr == nil {
+			returnErr = err
+		}
+	}()
+
+	writer := bufio.NewWriter(fp)
+	if err := WriteChangeSet(writer, version, &iavl.ChangeSet{Pairs: pairs}); err != nil {
+		return err
+	}
+	return writer.Flush()
 }
