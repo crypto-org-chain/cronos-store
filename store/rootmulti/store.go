@@ -216,7 +216,7 @@ func (c *historicalDBCache) invalidate() error {
 	return c.evictLocked(evictAll)
 }
 
-// evictBelow drops pruned heights, which reads reject, so they stop pinning deleted snapshot files; only historical reads call it.
+// evictBelow drops heights below earliest, which reads reject, so they stop pinning deleted snapshot files.
 func (c *historicalDBCache) evictBelow(earliest int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -456,7 +456,12 @@ func (rs *Store) Commit() types.CommitID {
 		}
 	}
 
-	return rs.publishQuerySnapshot().CommitID()
+	info := rs.publishQuerySnapshot()
+	// memiavl prunes snapshots in the background after a commit, so a pruned DB stays cached at most one more block.
+	if err := rs.historicalDBCache.evictBelow(rs.earliestVersion(rs.db)); err != nil {
+		rs.logger.Error("failed to close pruned historical DB", "err", err)
+	}
+	return info.CommitID()
 }
 
 func (rs *Store) Close() error {
@@ -622,10 +627,8 @@ func (rs *Store) acquireForVersion(version int64) (*querySnapshot, map[types.Sto
 	mounted, earliest := snap.stores, rs.earliestVersion(snap.db)
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
 	rs.releaseQuerySnapshot(snap)
-	if err := rs.historicalDBCache.evictBelow(earliest); err != nil {
-		rs.logger.Error("failed to close pruned historical DB", "err", err)
-	}
-	// reject before borrowing: a load for these heights reads a full snapshot only to fail.
+	// reject before borrowing so an unservable height never waits for a load slot; with earliest
+	// unreadable (0), a pruned height falls through to a load that rejects it.
 	if version < earliest || version > latest {
 		return nil, nil, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d is outside the retained range %d..%d", version, earliest, latest)
 	}
@@ -684,7 +687,7 @@ func (rs *Store) EarliestVersion() int64 {
 	return rs.earliestVersion(snap.db)
 }
 
-// earliestVersion is 0 when it can't be read, so a pruned height falls through to a load that rejects it.
+// earliestVersion is 0 when it can't be read.
 func (rs *Store) earliestVersion(db *memiavl.DB) int64 {
 	// memiavl prunes WAL entries up to the earliest retained snapshot, so the
 	// earliest queryable version is the version of that snapshot.
