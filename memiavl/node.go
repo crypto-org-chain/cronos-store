@@ -154,7 +154,7 @@ func appendLengthPrefixed(dst, bz []byte) []byte {
 	return append(dst, bz...)
 }
 
-// hashNodeInto hashes node's children first if they are not hashed yet; the out-parameter measured ~5% faster than returning the array.
+// hashNodeInto hashes node's children first if they are not hashed yet; the out-parameter lets MemNode hash straight into its inline array.
 func hashNodeInto(node Node, out *[SizeHash]byte) {
 	// sized for typical preimages; a longer key spills to the heap.
 	var scratch [256]byte
