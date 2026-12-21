@@ -26,16 +26,17 @@ func (s *VersionRangeFlagsSuite) TestNegativeVersionRangeRejected() {
 		},
 	}
 	commands := []struct {
-		name   string
-		newCmd func() *cobra.Command
-		args   func(outDir string) []string
+		name          string
+		newCmd        func() *cobra.Command
+		args          func(outDir string) []string
+		createsOutDir bool
 	}{
-		{"dump", func() *cobra.Command { return DumpChangeSetCmd(opts) }, func(outDir string) []string { return []string{outDir} }},
-		{"dump-memiavl", func() *cobra.Command { return DumpMemiavlChangeSetCmd(opts) }, func(outDir string) []string { return []string{outDir} }},
+		{"dump", func() *cobra.Command { return DumpChangeSetCmd(opts) }, func(outDir string) []string { return []string{outDir} }, true},
+		{"dump-memiavl", func() *cobra.Command { return DumpMemiavlChangeSetCmd(opts) }, func(outDir string) []string { return []string{outDir} }, true},
 		{"dump-versiondb", func() *cobra.Command { return DumpVersionDBChangeSetCmd(opts.DefaultStores) }, func(outDir string) []string {
 			return []string{filepath.Join(filepath.Dir(outDir), "versiondb"), outDir}
-		}},
-		{"print", PrintChangeSetCmd, func(outDir string) []string { return []string{filepath.Join(outDir, "changeset")} }},
+		}, true},
+		{"print", PrintChangeSetCmd, func(outDir string) []string { return []string{filepath.Join(outDir, "changeset")} }, false},
 	}
 	testCases := []struct {
 		name string
@@ -53,7 +54,9 @@ func (s *VersionRangeFlagsSuite) TestNegativeVersionRangeRejected() {
 				cmd := command.newCmd()
 				cmd.SetArgs(append(command.args(outDir), tc.args...))
 				s.Require().ErrorContains(cmd.Execute(), "invalid version range")
-				s.Require().NoDirExists(outDir)
+				if command.createsOutDir {
+					s.Require().NoDirExists(outDir)
+				}
 			})
 		}
 	}

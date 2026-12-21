@@ -37,6 +37,8 @@ const (
 	flagRateLimit        = "rate-limit"
 )
 
+const dumpEndVersionUsage = "The end version, exclusive, default to latestVersion+1"
+
 // addVersionRangeFlags registers the flags getVersionRange reads.
 func addVersionRangeFlags(cmd *cobra.Command, endUsage string) {
 	cmd.Flags().Int64(flagStartVersion, 0, "The start version")
