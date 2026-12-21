@@ -1,0 +1,136 @@
+package client
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/cosmos/iavl"
+	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
+	"github.com/stretchr/testify/suite"
+
+	"github.com/cosmos/cosmos-sdk/store/v2/types"
+)
+
+const testOtherStoreKey = "staking"
+
+type DumpVersionDBChangeSetCmdSuite struct {
+	suite.Suite
+}
+
+func TestDumpVersionDBChangeSetCmdSuite(t *testing.T) {
+	suite.Run(t, new(DumpVersionDBChangeSetCmdSuite))
+}
+
+func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
+	changeSets := map[int64][]*types.StoreKVPair{
+		1: {{StoreKey: testStoreKey, Key: []byte("a"), Value: []byte("a1")}},
+		2: {
+			{StoreKey: testStoreKey, Key: []byte("b"), Value: []byte("b2")},
+			{StoreKey: testOtherStoreKey, Key: []byte("x"), Value: []byte("x2")},
+		},
+		3: {{StoreKey: testStoreKey, Key: []byte("a"), Value: []byte("a3")}},
+	}
+	// writes at a version only, older writes still visible through the iterator are skipped
+	expDumps := map[string]map[int64][]*iavl.KVPair{
+		testStoreKey: {
+			0: nil,
+			1: {{Key: []byte("a"), Value: []byte("a1")}},
+			2: {{Key: []byte("b"), Value: []byte("b2")}},
+			3: {{Key: []byte("a"), Value: []byte("a3")}},
+		},
+		testOtherStoreKey: {
+			0: nil,
+			1: nil,
+			2: {{Key: []byte("x"), Value: []byte("x2")}},
+			3: nil,
+		},
+	}
+
+	testCases := []struct {
+		name        string
+		args        []string
+		expVersions []int64
+		expErrMsg   string
+	}{
+		{
+			name:        "default range dumps up to the latest version",
+			expVersions: []int64{0, 1, 2, 3},
+		},
+		{
+			name:        "explicit range is end-exclusive",
+			args:        []string{"--" + flagStartVersion, "2", "--" + flagEndVersion, "3"},
+			expVersions: []int64{2},
+		},
+		{
+			name:      "empty range",
+			args:      []string{"--" + flagStartVersion, "3", "--" + flagEndVersion, "3"},
+			expErrMsg: "invalid version range",
+		},
+		{
+			name:      "start beyond the latest version",
+			args:      []string{"--" + flagStartVersion, "5"},
+			expErrMsg: "invalid version range",
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			dir := filepath.Join(s.T().TempDir(), "versiondb")
+			outDir := filepath.Join(s.T().TempDir(), "out")
+
+			store, err := tsrocksdb.NewStore(dir)
+			s.Require().NoError(err)
+			for version := int64(1); version <= 3; version++ {
+				s.Require().NoError(store.PutAtVersion(version, changeSets[version]))
+			}
+			s.Require().NoError(store.Close())
+
+			cmd := DumpVersionDBChangeSetCmd([]string{testStoreKey, testOtherStoreKey})
+			cmd.SetArgs(append([]string{dir, outDir}, tc.args...))
+			err = cmd.Execute()
+			if tc.expErrMsg != "" {
+				s.Require().ErrorContains(err, tc.expErrMsg)
+				return
+			}
+			s.Require().NoError(err)
+
+			var expFiles []string
+			for _, storeKey := range []string{testStoreKey, testOtherStoreKey} {
+				for _, version := range tc.expVersions {
+					name := fmt.Sprintf("%s-%d", storeKey, version)
+					expFiles = append(expFiles, name)
+					s.Require().Equal(
+						map[int64][]*iavl.KVPair{version: expDumps[storeKey][version]},
+						s.readDump(filepath.Join(outDir, name)),
+						name,
+					)
+				}
+			}
+			s.Require().ElementsMatch(expFiles, s.listFiles(outDir))
+		})
+	}
+}
+
+func (s *DumpVersionDBChangeSetCmdSuite) readDump(file string) map[int64][]*iavl.KVPair {
+	dump := make(map[int64][]*iavl.KVPair)
+	s.Require().NoError(withChangeSetFile(file, func(reader Reader) error {
+		_, err := IterateChangeSets(reader, func(version int64, changeSet *iavl.ChangeSet) (bool, error) {
+			dump[version] = changeSet.Pairs
+			return true, nil
+		})
+		return err
+	}))
+	return dump
+}
+
+func (s *DumpVersionDBChangeSetCmdSuite) listFiles(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	s.Require().NoError(err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}

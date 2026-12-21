@@ -527,6 +527,20 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer versionDB.Close()
+
+			if endVersion == 0 {
+				latestVersion, err := versionDB.GetLatestVersion()
+				if err != nil {
+					return err
+				}
+				endVersion = latestVersion + 1
+				fmt.Println("end version not specified, default to latest version + 1,", endVersion)
+			}
+			if endVersion <= startVersion {
+				return fmt.Errorf("invalid version range: %d >= %d", startVersion, endVersion)
+			}
+
 			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
 				return err
 			}
@@ -580,5 +594,7 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().Int64(flagStartVersion, 0, "The start version")
+	cmd.Flags().Int64(flagEndVersion, 0, "The end version, exclusive, default to latestVersion+1")
 	return cmd
 }
