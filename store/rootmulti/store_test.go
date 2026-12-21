@@ -997,6 +997,51 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 	}
 }
 
+func TestHistoricalReadEvictsPrunedCachedDB(t *testing.T) {
+	query := func(rs *Store, height int64) error {
+		_, err := rs.Query(&types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k"), Height: height})
+		return err
+	}
+	testCases := []struct {
+		name    string
+		read    func(rs *Store, pruned int64) error
+		wantErr error
+	}{
+		{"query pruned height", query, sdkerrors.ErrInvalidHeight},
+		{"cache multistore pruned height", func(rs *Store, pruned int64) error {
+			_, err := rs.CacheMultiStoreWithVersion(pruned)
+			return err
+		}, sdkerrors.ErrInvalidHeight},
+		{"query retained height", func(rs *Store, _ int64) error { return query(rs, rs.EarliestVersion()) }, nil},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rs, key := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
+			for i := 0; i < 3; i++ {
+				rs.GetKVStore(key).Set([]byte("k"), []byte{byte(i)})
+				rs.Commit()
+			}
+			pruned := rs.EarliestVersion()
+			require.Less(t, pruned, rs.LatestVersion())
+			require.NoError(t, query(rs, pruned))
+			require.Contains(t, cachedRefs(rs.historicalDBCache), pruned)
+
+			require.Eventually(t, func() bool {
+				rs.Commit()
+				return rs.EarliestVersion() > pruned && rs.EarliestVersion() < rs.LatestVersion()
+			}, 10*time.Second, time.Millisecond, "the cached height must be pruned")
+
+			err := tc.read(rs, pruned)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NotContains(t, cachedRefs(rs.historicalDBCache), pruned, "a pruned height's DB keeps its deleted snapshot mapped")
+		})
+	}
+}
+
 // memiavl.Load falls back to the latest reachable version for a target past the WAL.
 func TestLoadAtVersionRejectsUnreachedHeight(t *testing.T) {
 	store, versions := newTestStore(t, 2)

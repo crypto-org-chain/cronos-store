@@ -195,7 +195,7 @@ func (c *historicalDBCache) close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
-	return c.evictAllLocked()
+	return c.evictLocked(evictAll)
 }
 
 // invalidate drains the cache and makes in-flight loads serve their result uncached,
@@ -204,13 +204,27 @@ func (c *historicalDBCache) invalidate() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	clear(c.loading) // later borrowers start a fresh load instead of joining one over the old files
-	return c.evictAllLocked()
+	return c.evictLocked(evictAll)
 }
 
-// evictAllLocked closes unborrowed entries; borrowed ones close on release.
-func (c *historicalDBCache) evictAllLocked() error {
+// evictBelow drops entries for heights pruned below earliest, which reads reject, so they'd only pin deleted snapshot files.
+func (c *historicalDBCache) evictBelow(earliest int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.evictLocked(func(e *historicalDBEntry) bool { return e.version < earliest })
+}
+
+func evictAll(*historicalDBEntry) bool { return true }
+
+// evictLocked unlists the entries drop selects and closes the unborrowed ones; borrowed ones close on release.
+func (c *historicalDBCache) evictLocked(drop func(*historicalDBEntry) bool) error {
 	var errs []error
+	kept := c.entries[:0]
 	for _, e := range c.entries {
+		if !drop(e) {
+			kept = append(kept, e)
+			continue
+		}
 		e.evicted = true
 		if e.refs == 0 {
 			if err := e.db.Close(); err != nil {
@@ -218,7 +232,8 @@ func (c *historicalDBCache) evictAllLocked() error {
 			}
 		}
 	}
-	c.entries = nil
+	clear(c.entries[len(kept):])
+	c.entries = kept
 	return stderrors.Join(errs...)
 }
 
@@ -598,7 +613,10 @@ func (rs *Store) acquireForVersion(version int64) (*querySnapshot, map[types.Sto
 	mounted, earliest := snap.stores, rs.earliestVersion(snap.db)
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
 	rs.releaseQuerySnapshot(snap)
-	// a load can't serve these heights, but would hold a loadSem slot through a full load attempt.
+	if err := rs.historicalDBCache.evictBelow(earliest); err != nil {
+		rs.logger.Error("failed to close pruned historical DB", "err", err)
+	}
+	// reject before borrowing: a load for these heights reads a full snapshot only to fail.
 	if version < earliest || version > latest {
 		return nil, nil, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d is outside the retained range %d..%d", version, earliest, latest)
 	}
