@@ -73,27 +73,35 @@ func (c *historicalDBCache) lookup(version int64) *pinnedDB {
 // if it is not cached. Concurrent misses for one version share a single load.
 // load returns a DB holding one reference, which goes to the first borrower; the cache adds its own when it lists the DB.
 func (c *historicalDBCache) borrow(version int64, load func() (*pinnedDB, error)) (*pinnedDB, error) {
+	db, call, loader, err := c.begin(version)
+	switch {
+	case err != nil || db != nil:
+		return db, err
+	case loader:
+		c.fill(version, call, load)
+	default:
+		<-call.done
+	}
+	return call.db, call.err
+}
+
+// begin returns the cached DB, or the in-flight load to wait on; loader means the caller must run that load.
+func (c *historicalDBCache) begin(version int64) (db *pinnedDB, call *historicalDBLoad, loader bool, err error) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.closed {
-		c.mu.Unlock()
-		return nil, errHistoricalDBCacheClosed
+		return nil, nil, false, errHistoricalDBCacheClosed
 	}
 	if db := c.lookup(version); db != nil {
-		c.mu.Unlock()
-		return db, nil
+		return db, nil, false, nil
 	}
 	if call, ok := c.loading[version]; ok {
 		call.waiters++
-		c.mu.Unlock()
-		<-call.done
-		return call.db, call.err
+		return nil, call, false, nil
 	}
-	call := &historicalDBLoad{done: make(chan struct{})}
+	call = &historicalDBLoad{done: make(chan struct{})}
 	c.loading[version] = call
-	c.mu.Unlock()
-
-	c.fill(version, call, load)
-	return call.db, call.err
+	return nil, call, true, nil
 }
 
 // fill loads outside c.mu so slow I/O doesn't block other borrowers, and
@@ -102,27 +110,7 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 	var db *pinnedDB
 	call.err = errHistoricalDBLoadAborted // kept if load panics
 	defer func() {
-		c.mu.Lock()
-		// Removing the load and inserting the entry under one lock means later
-		// borrowers either joined call (counted in waiters) or will find the entry.
-		current := c.loading[version] == call // false only when invalidate dropped this load; the slot may now hold a fresh one
-		if current {
-			delete(c.loading, version)
-		}
-		switch {
-		case call.err != nil: // borrowers get the error; nothing to publish
-		case c.closed:
-			call.err = errHistoricalDBCacheClosed
-		case !current:
-			// invalidated mid-load: this DB may map unlinked files, so only its borrowers get it.
-			db.retain(call.waiters)
-			call.db = db
-		default:
-			db.retain(1 + call.waiters)
-			c.insert(version, db)
-			call.db = db
-		}
-		c.mu.Unlock()
+		c.publish(version, call, db)
 		if call.db == nil && db != nil {
 			db.releaseLogged(c.logger)
 		}
@@ -135,6 +123,31 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 	defer func() { <-c.loadSem }()
 
 	db, call.err = load()
+}
+
+// publish sets call's result and lists db unless the load was dropped or failed.
+func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *pinnedDB) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Removing the load and inserting the entry under one lock means later
+	// borrowers either joined call (counted in waiters) or will find the entry.
+	current := c.loading[version] == call // false only when invalidate dropped this load; the slot may now hold a fresh one
+	if current {
+		delete(c.loading, version)
+	}
+	switch {
+	case call.err != nil: // borrowers get the error; nothing to publish
+	case c.closed:
+		call.err = errHistoricalDBCacheClosed
+	case !current:
+		// invalidated mid-load: this DB may map unlinked files, so only its borrowers get it.
+		db.retain(call.waiters)
+		call.db = db
+	default:
+		db.retain(1 + call.waiters)
+		c.insert(version, db)
+		call.db = db
+	}
 }
 
 // insert evicts the LRU entry when full. Caller must hold c.mu.

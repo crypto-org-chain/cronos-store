@@ -39,7 +39,7 @@ func newPinnedDB(db *memiavl.DB, commitInfo *types.CommitInfo) *pinnedDB {
 	return p
 }
 
-// retain adds n references for a caller that already holds one.
+// retain adds n references for a caller that already holds one, and panics if none is held.
 func (p *pinnedDB) retain(n int) {
 	if !p.tryRetain(n) {
 		panic(fmt.Sprintf("pinnedDB: retain with refs=%d", p.refs.Load()))
