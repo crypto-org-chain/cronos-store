@@ -715,18 +715,6 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 		}()
 		return ch
 	}
-	loadingCall := func() *historicalDBLoad {
-		cache.mu.Lock()
-		defer cache.mu.Unlock()
-		return cache.loading[targetVersion]
-	}
-	waitForWaiters := func(call *historicalDBLoad, n int) {
-		require.Eventually(t, func() bool {
-			cache.mu.Lock()
-			defer cache.mu.Unlock()
-			return call.waiters == n
-		}, 10*time.Second, time.Millisecond)
-	}
 
 	const staleBorrowers = 3
 	unblockStale := make(chan struct{})
@@ -735,18 +723,18 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 	for i := range stale {
 		stale[i] = borrowAsync(staleLoad)
 	}
-	require.Eventually(t, func() bool { return loadingCall() != nil }, 10*time.Second, time.Millisecond)
-	staleCall := loadingCall()
-	waitForWaiters(staleCall, staleBorrowers-1)
+	require.Eventually(t, func() bool { return loadingCall(cache, targetVersion) != nil }, 10*time.Second, time.Millisecond)
+	staleCall := loadingCall(cache, targetVersion)
+	waitForWaiters(t, cache, staleCall, staleBorrowers-1)
 
 	// a reload lands while the stale load is in flight.
 	require.NoError(t, cache.invalidate())
 
 	unblockFresh := make(chan struct{})
 	fresh := []<-chan *historicalDBEntry{borrowAsync(blockedLoad(unblockFresh))}
-	require.Eventually(t, func() bool { c := loadingCall(); return c != nil && c != staleCall }, 10*time.Second, time.Millisecond,
+	require.Eventually(t, func() bool { c := loadingCall(cache, targetVersion); return c != nil && c != staleCall }, 10*time.Second, time.Millisecond,
 		"a borrower after invalidate joined the load over the old directory")
-	freshCall := loadingCall()
+	freshCall := loadingCall(cache, targetVersion)
 
 	close(unblockStale)
 	var racing *historicalDBEntry
@@ -758,16 +746,16 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 		require.Same(t, racing, e)
 	}
 	require.Equal(t, staleBorrowers, racing.refs)
-	require.Empty(t, cachedEntries(cache))
-	require.Same(t, freshCall, loadingCall(), "the stale load must not drop the fresh one")
+	require.Empty(t, cachedRefs(cache))
+	require.Same(t, freshCall, loadingCall(cache, targetVersion), "the stale load must not drop the fresh one")
 
 	fresh = append(fresh, borrowAsync(blockedLoad(unblockFresh)))
-	waitForWaiters(freshCall, 1)
+	waitForWaiters(t, cache, freshCall, 1)
 	close(unblockFresh)
 	freshEntry := <-fresh[0]
 	require.Same(t, freshEntry, <-fresh[1])
 	require.NotSame(t, freshEntry, racing)
-	require.Equal(t, []*historicalDBEntry{freshEntry}, cachedEntries(cache))
+	require.Equal(t, map[int64]int{targetVersion: 2}, cachedRefs(cache), "only the fresh load is cached")
 
 	for range staleBorrowers - 1 {
 		cache.release(racing)
@@ -780,10 +768,29 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 	require.Empty(t, cache.loadSem)
 }
 
-func cachedEntries(c *historicalDBCache) []*historicalDBEntry {
+func cachedRefs(c *historicalDBCache) map[int64]int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return slices.Clone(c.entries)
+	refs := make(map[int64]int, len(c.entries))
+	for _, e := range c.entries {
+		refs[e.version] = e.refs
+	}
+	return refs
+}
+
+func loadingCall(c *historicalDBCache, version int64) *historicalDBLoad {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.loading[version]
+}
+
+func waitForWaiters(t *testing.T, c *historicalDBCache, call *historicalDBLoad, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return call.waiters == n
+	}, 10*time.Second, time.Millisecond, "borrowers never joined the load")
 }
 
 func TestCacheMultiStoreWithVersionCloser(t *testing.T) {
@@ -818,31 +825,17 @@ func TestCacheMultiStoreWithVersionCloser(t *testing.T) {
 	val := cms.GetKVStore(key).Get([]byte("k"))
 	require.Equal(t, []byte("v"), val)
 
-	entry := cachedHistoricalEntry(t, rs.historicalDBCache, 1)
-	require.Equal(t, 2, entry.refs, "both stores should share one cached DB")
+	require.Equal(t, map[int64]int{1: 2}, cachedRefs(rs.historicalDBCache), "both stores should share one cached DB")
 
 	// A double Close must not release the other store's borrow.
 	require.NoError(t, closer.Close())
 	require.NoError(t, closer.Close())
-	require.Equal(t, 1, cachedHistoricalEntry(t, rs.historicalDBCache, 1).refs)
+	require.Equal(t, map[int64]int{1: 1}, cachedRefs(rs.historicalDBCache))
 	require.Nil(t, cms2.GetKVStore(key).Get([]byte("k2")))
 	require.Equal(t, []byte("v"), cms2.GetKVStore(key).Get([]byte("k")))
 
 	require.NoError(t, cms2.(io.Closer).Close())
-	require.Equal(t, 0, cachedHistoricalEntry(t, rs.historicalDBCache, 1).refs)
-}
-
-func cachedHistoricalEntry(t *testing.T, c *historicalDBCache, version int64) historicalDBEntry {
-	t.Helper()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, e := range c.entries {
-		if e.version == version {
-			return *e
-		}
-	}
-	t.Fatalf("version %d not cached", version)
-	return historicalDBEntry{}
+	require.Equal(t, map[int64]int{1: 0}, cachedRefs(rs.historicalDBCache))
 }
 
 // Concurrent misses for one version must share a single load and see its
@@ -855,23 +848,24 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 		return loadAtVersion(store.dir, store.opts, store.chainId, version)
 	}
 	errLoad := stderrors.New("load failed")
+	const borrowers = 8
 
 	testCases := []struct {
 		name       string
 		load       func() (*memiavl.DB, error)
 		midLoad    func(c *historicalDBCache)
-		wantErr    string
-		wantFailed int // the panicking loader itself returns nothing
+		wantErr    error
+		wantFailed int
 	}{
-		{"load succeeds", loadOK, nil, "", 0},
-		{"load fails", func() (*memiavl.DB, error) { return nil, errLoad }, nil, errLoad.Error(), 8},
-		{"load panics", func() (*memiavl.DB, error) { panic("boom") }, nil, "did not complete", 7},
-		{"cache closed mid-load", loadOK, func(c *historicalDBCache) { require.NoError(t, c.close()) }, errHistoricalDBCacheClosed.Error(), 8},
+		{"load succeeds", loadOK, nil, nil, 0},
+		{"load fails", func() (*memiavl.DB, error) { return nil, errLoad }, nil, errLoad, borrowers},
+		// the panicking loader itself returns nothing.
+		{"load panics", func() (*memiavl.DB, error) { panic("boom") }, nil, errHistoricalDBLoadAborted, borrowers - 1},
+		{"cache closed mid-load", loadOK, func(c *historicalDBCache) { require.NoError(t, c.close()) }, errHistoricalDBCacheClosed, borrowers},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			const borrowers = 8
 			cache := newHistoricalDBCache(2)
 			t.Cleanup(func() { require.NoError(t, cache.close()) })
 
@@ -896,12 +890,8 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 				})
 			}
 
-			require.Eventually(t, func() bool {
-				cache.mu.Lock()
-				defer cache.mu.Unlock()
-				call := cache.loading[version]
-				return call != nil && call.waiters == borrowers-1
-			}, 10*time.Second, time.Millisecond, "borrowers never joined one load")
+			require.Eventually(t, func() bool { return loadingCall(cache, version) != nil }, 10*time.Second, time.Millisecond)
+			waitForWaiters(t, cache, loadingCall(cache, version), borrowers-1)
 			if tc.midLoad != nil {
 				tc.midLoad(cache)
 			}
@@ -912,17 +902,17 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 			require.Empty(t, cache.loadSem)
 			var failed int
 			for i := range borrowers {
-				if tc.wantErr == "" {
+				if tc.wantErr == nil {
 					require.NoError(t, errs[i])
 					require.Same(t, entries[0], entries[i])
 					cache.release(entries[i])
 				} else if errs[i] != nil {
-					require.ErrorContains(t, errs[i], tc.wantErr)
+					require.ErrorIs(t, errs[i], tc.wantErr)
 					failed++
 				}
 			}
-			if tc.wantErr == "" {
-				require.Equal(t, 0, cachedHistoricalEntry(t, cache, version).refs)
+			if tc.wantErr == nil {
+				require.Equal(t, map[int64]int{version: 0}, cachedRefs(cache))
 				return
 			}
 			require.Equal(t, tc.wantFailed, failed)
@@ -1908,37 +1898,50 @@ func TestLatestHeightQueryRaceAgainstCommit(t *testing.T) {
 	wg.Wait()
 }
 
-func TestHistoricalQueryAfterRollbackDoesNotServeStaleCache(t *testing.T) {
-	rs, key := newLoadedStore(t, memiavl.Options{})
-
-	rs.GetKVStore(key).Set([]byte("k"), []byte("v1"))
-	rs.Commit()
-	rs.GetKVStore(key).Set([]byte("k"), []byte("v2"))
-	rs.Commit()
-	// Commit past the queried height so the query below goes through the historical
-	// DB cache rather than the latest-height query snapshot.
-	rs.GetKVStore(key).Set([]byte("k"), []byte("v3"))
-	rs.Commit()
-
-	// Query mutates req.Path, so each call needs its own request.
-	newQuery := func() *types.RequestQuery {
-		return &types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k"), Height: 2, Prove: true}
+func TestHistoricalReadAfterRollbackDoesNotServeStaleCache(t *testing.T) {
+	testCases := []struct {
+		name string
+		read func(t *testing.T, rs *Store, key types.StoreKey, height int64) []byte
+	}{
+		{"query", func(t *testing.T, rs *Store, _ types.StoreKey, height int64) []byte {
+			t.Helper()
+			res, err := rs.Query(&types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k"), Height: height, Prove: true})
+			require.NoError(t, err)
+			return res.Value
+		}},
+		{"cache multistore", func(t *testing.T, rs *Store, key types.StoreKey, height int64) []byte {
+			t.Helper()
+			cms, err := rs.CacheMultiStoreWithVersion(height)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, cms.(io.Closer).Close()) }()
+			return cms.GetKVStore(key).Get([]byte("k"))
+		}},
 	}
-	res, err := rs.Query(newQuery())
-	require.NoError(t, err)
-	require.Equal(t, []byte("v2"), res.Value)
 
-	require.NoError(t, rs.RollbackToVersion(1))
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rs, key := newLoadedStore(t, memiavl.Options{})
+			commit := func(value string) {
+				rs.GetKVStore(key).Set([]byte("k"), []byte(value))
+				rs.Commit()
+			}
+			// height 3 keeps height 2 on the historical DB cache, not the latest-height snapshot.
+			commit("v1")
+			commit("v2")
+			commit("v3")
+			require.Equal(t, []byte("v2"), tc.read(t, rs, key, 2))
+			require.Contains(t, cachedRefs(rs.historicalDBCache), int64(2))
 
-	// the cached version-2 db maps files the rollback discarded.
-	_, err = rs.Query(newQuery())
-	require.Error(t, err)
+			require.NoError(t, rs.RollbackToVersion(1))
+			require.Equal(t, int64(1), rs.LatestVersion())
+			require.Equal(t, []byte("v1"), tc.read(t, rs, key, 1))
+			commit("w2")
+			commit("w3")
 
-	// the rollback publishes its target as the latest height.
-	require.Equal(t, int64(1), rs.LatestVersion())
-	res, err = rs.Query(&types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k")})
-	require.NoError(t, err)
-	require.Equal(t, []byte("v1"), res.Value)
+			// the cached version-2 DB maps the files the rollback discarded.
+			require.Equal(t, []byte("w2"), tc.read(t, rs, key, 2))
+		})
+	}
 }
 
 func TestRollbackToVersionKeepsMountedStores(t *testing.T) {
