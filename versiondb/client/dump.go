@@ -42,6 +42,10 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
+			startVersion, endVersion, err := getVersionRange(cmd)
+			if err != nil {
+				return err
+			}
 			db, err := opts.OpenReadOnlyDB(ctx.Viper.GetString(flags.FlagHome), server.GetAppDBBackend(ctx.Viper))
 			if err != nil {
 				return err
@@ -49,14 +53,6 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 
 			cacheSize := cast.ToInt(ctx.Viper.Get(server.FlagIAVLCacheSize))
 
-			startVersion, err := cmd.Flags().GetInt64(flagStartVersion)
-			if err != nil {
-				return err
-			}
-			endVersion, err := cmd.Flags().GetInt64(flagEndVersion)
-			if err != nil {
-				return err
-			}
 			chunkSize, err := cmd.Flags().GetInt(flagChunkSize)
 			if err != nil {
 				return err
@@ -163,8 +159,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64(flagStartVersion, 0, "The start version")
-	cmd.Flags().Int64(flagEndVersion, 0, "The end version, exclusive, default to latestVersion+1")
+	addVersionRangeFlags(cmd, "The end version, exclusive, default to latestVersion+1")
 	cmd.Flags().Int(flagConcurrency, runtime.NumCPU(), "Number concurrent goroutines to parallelize the work")
 	cmd.Flags().Int(server.FlagIAVLCacheSize, 781250, "size of the iavl tree cache")
 	cmd.Flags().Int(flagChunkSize, DefaultChunkSize, "size of the block chunk")
@@ -185,19 +180,15 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
+			startVersion, endVersion, err := getVersionRange(cmd)
+			if err != nil {
+				return err
+			}
 			outDir := args[0]
 			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
 				return err
 			}
 
-			startVersion, err := cmd.Flags().GetInt64(flagStartVersion)
-			if err != nil {
-				return err
-			}
-			endVersion, err := cmd.Flags().GetInt64(flagEndVersion)
-			if err != nil {
-				return err
-			}
 			chunkSize, err := cmd.Flags().GetInt(flagChunkSize)
 			if err != nil {
 				return err
@@ -294,8 +285,7 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64(flagStartVersion, 0, "The start version")
-	cmd.Flags().Int64(flagEndVersion, 0, "The end version, exclusive, default to latestVersion+1")
+	addVersionRangeFlags(cmd, "The end version, exclusive, default to latestVersion+1")
 	cmd.Flags().Int(flagChunkSize, DefaultChunkSize, "size of the block chunk")
 	cmd.Flags().Int(flagZlibLevel, 6, "level of zlib compression, 0: plain data, 1: fast, 9: best, default: 6, if not 0 the output file name will have .zz extension")
 	cmd.Flags().String(flagStores, "", "list of store names, default to the current store list in application")
@@ -515,14 +505,7 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			dir := args[0]
 			outDir := args[1]
 
-			startVersion, err := cmd.Flags().GetInt64(flagStartVersion)
-			if err != nil {
-				return err
-			}
-			if startVersion < 0 {
-				return fmt.Errorf("invalid start version: %d", startVersion)
-			}
-			endVersion, err := cmd.Flags().GetInt64(flagEndVersion)
+			startVersion, endVersion, err := getVersionRange(cmd)
 			if err != nil {
 				return err
 			}
@@ -562,8 +545,7 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64(flagStartVersion, 0, "The start version")
-	cmd.Flags().Int64(flagEndVersion, 0, "The end version, exclusive, default to latestVersion+1")
+	addVersionRangeFlags(cmd, "The end version, exclusive, default to latestVersion+1")
 	return cmd
 }
 

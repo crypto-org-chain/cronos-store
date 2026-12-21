@@ -1,0 +1,60 @@
+package client
+
+import (
+	"path/filepath"
+	"testing"
+
+	dbm "github.com/cosmos/cosmos-db"
+	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/suite"
+)
+
+type VersionRangeFlagsSuite struct {
+	suite.Suite
+}
+
+func TestVersionRangeFlagsSuite(t *testing.T) {
+	suite.Run(t, new(VersionRangeFlagsSuite))
+}
+
+func (s *VersionRangeFlagsSuite) TestNegativeVersionRangeRejected() {
+	opts := Options{
+		DefaultStores: []string{testStoreKey},
+		OpenReadOnlyDB: func(string, dbm.BackendType) (dbm.DB, error) {
+			s.FailNow("db must not be opened for an invalid range")
+			return nil, nil
+		},
+	}
+	commands := []struct {
+		name   string
+		newCmd func() *cobra.Command
+		args   func(outDir string) []string
+	}{
+		{"dump", func() *cobra.Command { return DumpChangeSetCmd(opts) }, func(outDir string) []string { return []string{outDir} }},
+		{"dump-memiavl", func() *cobra.Command { return DumpMemiavlChangeSetCmd(opts) }, func(outDir string) []string { return []string{outDir} }},
+		{"dump-versiondb", func() *cobra.Command { return DumpVersionDBChangeSetCmd(opts.DefaultStores) }, func(outDir string) []string {
+			return []string{filepath.Join(filepath.Dir(outDir), "versiondb"), outDir}
+		}},
+		{"print", PrintChangeSetCmd, func(outDir string) []string { return []string{filepath.Join(outDir, "changeset")} }},
+	}
+	testCases := []struct {
+		name string
+		args []string
+	}{
+		{"negative start version", []string{"--" + flagStartVersion, "-1"}},
+		{"negative end version", []string{"--" + flagEndVersion, "-1"}},
+	}
+
+	for _, command := range commands {
+		for _, tc := range testCases {
+			s.Run(command.name+"/"+tc.name, func() {
+				outDir := filepath.Join(s.T().TempDir(), "out")
+
+				cmd := command.newCmd()
+				cmd.SetArgs(append(command.args(outDir), tc.args...))
+				s.Require().ErrorContains(cmd.Execute(), "invalid version range")
+				s.Require().NoDirExists(outDir)
+			})
+		}
+	}
+}

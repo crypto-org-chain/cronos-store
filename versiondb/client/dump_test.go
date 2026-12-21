@@ -83,7 +83,7 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			name:      "negative start version",
 			malleate:  populate,
 			args:      []string{"--" + flagStartVersion, "-1"},
-			expErrMsg: "invalid start version",
+			expErrMsg: "invalid version range",
 		},
 		{
 			name:      "missing db is not created",

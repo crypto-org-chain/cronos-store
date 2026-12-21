@@ -19,11 +19,7 @@ func PrintChangeSetCmd() *cobra.Command {
 				return err
 			}
 
-			startVersion, err := cmd.Flags().GetInt64(flagStartVersion)
-			if err != nil {
-				return err
-			}
-			endVersion, err := cmd.Flags().GetInt64(flagEndVersion)
+			startVersion, endVersion, err := getVersionRange(cmd)
 			if err != nil {
 				return err
 			}
@@ -67,7 +63,6 @@ func PrintChangeSetCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().Bool(flagNoParseChangeset, false, "if parse and output the change set content, otherwise only version numbers are outputted")
-	cmd.Flags().Int64(flagStartVersion, 0, "Start of the version range to print")
-	cmd.Flags().Int64(flagEndVersion, 0, "End(exclusive) of the version range to print, 0 means no end")
+	addVersionRangeFlags(cmd, "End(exclusive) of the version range to print, 0 means no end")
 	return cmd
 }
