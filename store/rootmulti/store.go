@@ -41,15 +41,15 @@ func newPinnedDB(db *memiavl.DB, commitInfo *types.CommitInfo) *pinnedDB {
 
 // retain adds n references for a caller that already holds one.
 func (p *pinnedDB) retain(n int) {
-	if !p.tryRetain(int64(n)) {
+	if !p.tryRetain(n) {
 		panic(fmt.Sprintf("pinnedDB: retain with refs=%d", p.refs.Load()))
 	}
 }
 
 // tryRetain adds n only while a reference is held, so a closed DB is never revived.
-func (p *pinnedDB) tryRetain(n int64) bool {
+func (p *pinnedDB) tryRetain(n int) bool {
 	for cur := p.refs.Load(); cur > 0; cur = p.refs.Load() {
-		if p.refs.CompareAndSwap(cur, cur+n) {
+		if p.refs.CompareAndSwap(cur, cur+int64(n)) {
 			return true
 		}
 	}
@@ -62,7 +62,7 @@ func (p *pinnedDB) release() error {
 		panic(fmt.Sprintf("pinnedDB: release with refs=%d", n))
 	case n == 0:
 		if err := p.db.Close(); err != nil {
-			return fmt.Errorf("close version %d: %w", p.commitInfo.GetVersion(), err)
+			return fmt.Errorf("version %d: %w", p.commitInfo.GetVersion(), err)
 		}
 	}
 	return nil
