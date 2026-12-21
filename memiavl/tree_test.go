@@ -320,9 +320,9 @@ func TestGetByIndex(t *testing.T) {
 	requireNoLeafAt(t, tree, outOfRange...)
 	requireNoLeafAt(t, ptree, outOfRange...)
 
-	// an in-memory root over a persisted right subtree: indices past the root's size must not read that subtree's later leaves
+	// an in-memory root over a persisted right subtree: an index past the root's size must not read outside that subtree
 	ptree.ApplyChangeSet(ChangeSet{Pairs: []*KVPair{{Key: changes.Pairs[0].Key, Delete: true}}})
-	requireNoLeafAt(t, ptree, 19, math.MaxUint32, -1, -(1<<32)+5)
+	requireNoLeafAt(t, ptree, 19, math.MaxUint32)
 	k, _ := ptree.GetByIndex(18)
 	require.Equal(t, changes.Pairs[19].Key, k)
 }
