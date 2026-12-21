@@ -2,9 +2,11 @@ package client
 
 import (
 	"bufio"
+	"bytes"
 	"compress/zlib"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -534,47 +536,13 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 
 			for _, storeKey := range defaultStores {
 				for version := startVersion; version < endVersion; version++ {
-					it, err := versionDB.IteratorAtVersion(storeKey, nil, nil, &version)
-					if err != nil {
-						return err
-					}
-
 					fmt.Printf("begin dumping versiondb changeset %s at version %d\n", storeKey, version)
+					pairs, err := versionPairs(versionDB, storeKey, version)
+					if err != nil {
+						return err
+					}
 					kvsFile := filepath.Join(outDir, fmt.Sprintf("%s-%d", storeKey, version))
-					fpKvs, err := createFile(kvsFile)
-					if err != nil {
-						// release the iterator before the deferred store Close
-						_ = it.Close()
-						return err
-					}
-					kvsWriter := bufio.NewWriter(fpKvs)
-
-					var pairs []*iavl.KVPair
-					for ; it.Valid(); it.Next() {
-						if binary.LittleEndian.Uint64(it.Timestamp()) != uint64(version) {
-							continue
-						}
-						key := make([]byte, len(it.Key()))
-						copy(key, it.Key())
-						value := make([]byte, len(it.Value()))
-						copy(value, it.Value())
-						pair := &iavl.KVPair{Key: key, Value: value}
-						pairs = append(pairs, pair)
-					}
-					if err := it.Close(); err != nil {
-						return err
-					}
-					changeset := &iavl.ChangeSet{Pairs: pairs}
-					err = WriteChangeSet(kvsWriter, version, changeset)
-					if err != nil {
-						return err
-					}
-					err = kvsWriter.Flush()
-					if err != nil {
-						return err
-					}
-					err = fpKvs.Close()
-					if err != nil {
+					if err := writeChangeSetFile(kvsFile, version, &iavl.ChangeSet{Pairs: pairs}); err != nil {
 						return err
 					}
 					fmt.Printf("finish dumping versiondb changeset %s at version %d\n", storeKey, version)
@@ -584,4 +552,33 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 		},
 	}
 	return cmd
+}
+
+// versionPairs collects the pairs written exactly at version.
+func versionPairs(versionDB tsrocksdb.Store, storeKey string, version int64) (pairs []*iavl.KVPair, err error) {
+	it, err := versionDB.IteratorAtVersion(storeKey, nil, nil, &version)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, it.Close()) }()
+	for ; it.Valid(); it.Next() {
+		if binary.LittleEndian.Uint64(it.Timestamp()) != uint64(version) {
+			continue
+		}
+		pairs = append(pairs, &iavl.KVPair{Key: bytes.Clone(it.Key()), Value: bytes.Clone(it.Value())})
+	}
+	return pairs, nil
+}
+
+func writeChangeSetFile(name string, version int64, cs *iavl.ChangeSet) (err error) {
+	fp, err := createFile(name)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, fp.Close()) }()
+	writer := bufio.NewWriter(fp)
+	if err := WriteChangeSet(writer, version, cs); err != nil {
+		return err
+	}
+	return writer.Flush()
 }
