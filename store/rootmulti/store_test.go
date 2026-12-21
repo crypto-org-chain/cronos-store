@@ -991,8 +991,6 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 	pruned := func(t *testing.T) *Store {
 		t.Helper()
 		rs, _ := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
-		rs.Commit()
-		rs.Commit()
 		commitUntilPruned(t, rs, 2)
 		return rs
 	}
@@ -1067,7 +1065,7 @@ func TestHistoricalDBCacheEvictBelow(t *testing.T) {
 				cache.release(pruned)
 			}
 
-			require.NoError(t, cache.evictBelow(versions[1]))
+			cache.evictBelow(versions[1])
 
 			require.Equal(t, []int64{versions[2], versions[1]}, cachedVersions(cache), "retained entries keep their LRU order")
 			if tc.borrowed {
@@ -1080,9 +1078,8 @@ func TestHistoricalDBCacheEvictBelow(t *testing.T) {
 }
 
 func TestCommitEvictsPrunedCachedDB(t *testing.T) {
-	rs, key := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
+	rs, _ := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
 	for i := 0; i < 3; i++ {
-		rs.GetKVStore(key).Set([]byte("k"), []byte{byte(i)})
 		rs.Commit()
 	}
 	pruned := rs.EarliestVersion()
@@ -1091,11 +1088,8 @@ func TestCommitEvictsPrunedCachedDB(t *testing.T) {
 	require.Contains(t, cachedRefs(rs.historicalDBCache), pruned)
 
 	commitUntilPruned(t, rs, pruned)
-	require.Eventually(t, func() bool {
-		rs.Commit()
-		_, cached := cachedRefs(rs.historicalDBCache)[pruned]
-		return !cached
-	}, 10*time.Second, time.Millisecond, "a pruned height's DB keeps its deleted snapshot mapped")
+	rs.Commit()
+	require.NotContains(t, cachedRefs(rs.historicalDBCache), pruned, "a pruned height's DB keeps its deleted snapshot mapped")
 }
 
 // memiavl.Load falls back to the latest reachable version for a target past the WAL.

@@ -217,10 +217,12 @@ func (c *historicalDBCache) invalidate() error {
 }
 
 // evictBelow drops heights below earliest, which reads reject, so they stop pinning deleted snapshot files.
-func (c *historicalDBCache) evictBelow(earliest int64) error {
+func (c *historicalDBCache) evictBelow(earliest int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.evictLocked(func(e *historicalDBEntry) bool { return e.version < earliest })
+	if err := c.evictLocked(func(e *historicalDBEntry) bool { return e.version < earliest }); err != nil {
+		c.logger.Error("failed to close pruned historical DB", "err", err)
+	}
 }
 
 func evictAll(*historicalDBEntry) bool { return true }
@@ -457,10 +459,8 @@ func (rs *Store) Commit() types.CommitID {
 	}
 
 	info := rs.publishQuerySnapshot()
-	// memiavl prunes snapshots in the background after a commit, so a pruned DB stays cached at most one more block.
-	if err := rs.historicalDBCache.evictBelow(rs.earliestVersion(rs.db)); err != nil {
-		rs.logger.Error("failed to close pruned historical DB", "err", err)
-	}
+	// memiavl prunes in the background, so a pruned DB is evicted by the first commit after pruning finishes.
+	rs.historicalDBCache.evictBelow(rs.earliestVersion(rs.db))
 	return info.CommitID()
 }
 
