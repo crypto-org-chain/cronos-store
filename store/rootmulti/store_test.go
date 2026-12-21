@@ -528,13 +528,13 @@ func TestHistoricalDBCacheReuse(t *testing.T) {
 		return memiavl.Load(store.dir, opts, store.chainId)
 	}
 
-	// Borrow the entry multiple times.
+	// Borrow the DB multiple times.
 	const borrowTimes = 5
 	dbs := make([]*pinnedDB, borrowTimes)
 	for i := 0; i < borrowTimes; i++ {
-		entry, err := cache.borrow(targetVersion, pinLoad(loadFn))
+		db, err := cache.borrow(targetVersion, pinLoad(loadFn))
 		require.NoError(t, err)
-		dbs[i] = entry
+		dbs[i] = db
 	}
 
 	for i := 1; i < borrowTimes; i++ {
@@ -563,19 +563,19 @@ func TestHistoricalDBCacheEviction(t *testing.T) {
 	// Use a small cache so eviction happens quickly.
 	smallCache := newHistoricalDBCache(maxSize, log.NewNopLogger())
 
-	// Track the entries we borrow.
-	entries := make([]*pinnedDB, numVersions)
+	// Track the DBs we borrow.
+	dbs := make([]*pinnedDB, numVersions)
 	for i, v := range versions {
-		entry, err := smallCache.borrow(v, pinLoad(func() (*memiavl.DB, error) {
+		db, err := smallCache.borrow(v, pinLoad(func() (*memiavl.DB, error) {
 			opts := store.opts
 			opts.TargetVersion = uint32(v)
 			opts.ReadOnly = true
 			return memiavl.Load(store.dir, opts, store.chainId)
 		}))
 		require.NoError(t, err)
-		entries[i] = entry
+		dbs[i] = db
 		// Release immediately so refs drop to 0.
-		require.NoError(t, entry.release())
+		require.NoError(t, db.release())
 	}
 
 	// After loading numVersions entries into a cache of maxSize, only the most
@@ -583,7 +583,7 @@ func TestHistoricalDBCacheEviction(t *testing.T) {
 	newestFirst := slices.Clone(versions[numVersions-maxSize:])
 	slices.Reverse(newestFirst)
 	require.Equal(t, newestFirst, cachedVersions(smallCache), "only the newest maxSize versions stay cached")
-	for _, evicted := range entries[:numVersions-maxSize] {
+	for _, evicted := range dbs[:numVersions-maxSize] {
 		require.Empty(t, evicted.db.Trees(), "an evicted unborrowed DB must be closed")
 	}
 
@@ -612,7 +612,7 @@ func TestHistoricalDBCacheConcurrent(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			v := versions[i%numVersions]
-			entry, err := cache.borrow(v, pinLoad(func() (*memiavl.DB, error) {
+			db, err := cache.borrow(v, pinLoad(func() (*memiavl.DB, error) {
 				opts := store.opts
 				opts.TargetVersion = uint32(v)
 				opts.ReadOnly = true
@@ -622,9 +622,9 @@ func TestHistoricalDBCacheConcurrent(t *testing.T) {
 				return
 			}
 			mu.Lock()
-			borrowed[entry] = struct{}{}
+			borrowed[db] = struct{}{}
 			mu.Unlock()
-			assert.NoError(t, entry.release())
+			assert.NoError(t, db.release())
 		}(i)
 	}
 
@@ -1055,18 +1055,18 @@ func TestHistoricalDBCacheEvictBelow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := newHistoricalDBCache(len(versions), log.NewNopLogger())
 			t.Cleanup(func() { require.NoError(t, cache.close()) })
-			entries := make([]*pinnedDB, len(versions))
+			dbs := make([]*pinnedDB, len(versions))
 			for i, v := range versions {
-				e, err := cache.borrow(v, pinLoad(func() (*memiavl.DB, error) {
+				db, err := cache.borrow(v, pinLoad(func() (*memiavl.DB, error) {
 					return loadAtVersion(store.dir, store.opts, store.chainId, v)
 				}))
 				require.NoError(t, err)
-				entries[i] = e
+				dbs[i] = db
 			}
-			for _, e := range entries[1:] {
-				require.NoError(t, e.release())
+			for _, db := range dbs[1:] {
+				require.NoError(t, db.release())
 			}
-			pruned := entries[0]
+			pruned := dbs[0]
 			if !tc.borrowed {
 				require.NoError(t, pruned.release())
 			}
@@ -1731,15 +1731,18 @@ func TestReadPathsReleasePinnedDBs(t *testing.T) {
 
 func TestPinnedDBRefMisusePanics(t *testing.T) {
 	testCases := []struct {
-		name string
-		use  func(p *pinnedDB)
+		name     string
+		use      func(p *pinnedDB)
+		wantRefs int64
 	}{
-		{"release past zero", func(p *pinnedDB) { _ = p.release() }},
-		{"retain at zero", func(p *pinnedDB) { p.retain(1) }},
+		{"release past zero", func(p *pinnedDB) { _ = p.release() }, -1},
+		{"retain at zero leaves the count", func(p *pinnedDB) { p.retain(1) }, 0},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Panics(t, func() { tc.use(&pinnedDB{}) })
+			p := &pinnedDB{}
+			require.Panics(t, func() { tc.use(p) })
+			require.Equal(t, tc.wantRefs, p.refs.Load())
 		})
 	}
 }

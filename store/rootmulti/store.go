@@ -159,7 +159,7 @@ func (c *historicalDBCache) insert(version int64, db *pinnedDB) {
 	if len(c.entries) >= c.maxSize {
 		oldest := c.entries[len(c.entries)-1]
 		c.entries = c.entries[:len(c.entries)-1]
-		oldest.db.releaseLogged(c.logger) // borrowers still holding it keep it open
+		oldest.db.releaseLogged(c.logger) // borrowed ones close on their last release
 	}
 	c.entries = append([]historicalDBEntry{{version: version, db: db}}, c.entries...)
 }
@@ -198,7 +198,9 @@ func (c *historicalDBCache) evictLocked(drop func(historicalDBEntry) bool) error
 	kept := c.entries[:0]
 	for _, e := range c.entries {
 		if drop(e) {
-			errs = append(errs, e.db.release())
+			if err := e.db.release(); err != nil {
+				errs = append(errs, fmt.Errorf("version %d: %w", e.version, err))
+			}
 		} else {
 			kept = append(kept, e)
 		}
@@ -241,19 +243,24 @@ func newPinnedDB(db *memiavl.DB, commitInfo *types.CommitInfo) *pinnedDB {
 
 // tryAcquire fails once the last reference is gone, since the DB is then closed or closing.
 func (p *pinnedDB) tryAcquire() bool {
-	for n := p.refs.Load(); n > 0; n = p.refs.Load() {
-		if p.refs.CompareAndSwap(n, n+1) {
+	return p.addRefs(1)
+}
+
+// retain adds n references for a caller that already holds one.
+func (p *pinnedDB) retain(n int) {
+	if !p.addRefs(int64(n)) {
+		panic(fmt.Sprintf("pinnedDB: retain with refs=%d", p.refs.Load()))
+	}
+}
+
+// addRefs adds n only while a reference is held, so a closed DB is never revived.
+func (p *pinnedDB) addRefs(n int64) bool {
+	for cur := p.refs.Load(); cur > 0; cur = p.refs.Load() {
+		if p.refs.CompareAndSwap(cur, cur+n) {
 			return true
 		}
 	}
 	return false
-}
-
-// retain adds n references for a caller that already holds one; a closed DB can't be revived.
-func (p *pinnedDB) retain(n int) {
-	if prev := p.refs.Add(int64(n)) - int64(n); prev <= 0 {
-		panic(fmt.Sprintf("pinnedDB: retain with refs=%d", prev))
-	}
 }
 
 func (p *pinnedDB) release() error {
