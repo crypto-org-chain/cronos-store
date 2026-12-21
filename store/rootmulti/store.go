@@ -529,12 +529,12 @@ func (rs *Store) CacheMultiStore() types.CacheMultiStore {
 	return cachemulti.NewStore(stores, nil, nil, nil)
 }
 
-func (rs *Store) cacheMultiStoreFromDB(db *memiavl.DB, mounted map[types.StoreKey]types.CommitStore, release func() error) types.CacheMultiStore {
-	closer := newQueryCloser(release, rs.logger)
+func (rs *Store) cacheMultiStoreFromView(view versionView) types.CacheMultiStore {
+	closer := newQueryCloser(view.release, rs.logger)
 	stores := make(map[types.StoreKey]types.CacheWrapper)
 
 	// add the transient/mem stores registered in current app.
-	for k, store := range mounted {
+	for k, store := range view.mounted {
 		if store.GetStoreType() != types.StoreTypeIAVL {
 			stores[k] = store
 		}
@@ -542,7 +542,7 @@ func (rs *Store) cacheMultiStoreFromDB(db *memiavl.DB, mounted map[types.StoreKe
 
 	// a historical db may hold trees a later StoreUpgrade deleted or renamed;
 	// skip those, there's no current StoreKey for them.
-	for _, tree := range db.Trees() {
+	for _, tree := range view.db.Trees() {
 		key, ok := rs.keysByName[tree.Name]
 		if !ok {
 			continue
@@ -558,51 +558,52 @@ func (rs *Store) cacheMultiStoreFromDB(db *memiavl.DB, mounted map[types.StoreKe
 //
 // version == 0 means the latest committed snapshot, not the live working state.
 func (rs *Store) CacheMultiStoreWithVersion(version int64) (types.CacheMultiStore, error) {
-	snap, mounted, err := rs.acquireForVersion(version)
+	view, err := rs.openVersion(version)
 	if err != nil {
 		return nil, err
 	}
-	if snap != nil {
-		// the caller's Close releases the snapshot, so it outlives later reloads.
-		return rs.cacheMultiStoreFromDB(snap.db, mounted, snap.release), nil
-	}
-	entry, err := rs.borrowHistoricalDB(version)
-	if err != nil {
-		return nil, err
-	}
-	release := func() error {
-		rs.historicalDBCache.release(entry)
-		return nil
-	}
-	return rs.cacheMultiStoreFromDB(entry.db, mounted, release), nil
+	// the caller's Close releases the view, so it outlives later reloads.
+	return rs.cacheMultiStoreFromView(view), nil
 }
 
-func (rs *Store) borrowHistoricalDB(version int64) (*historicalDBEntry, error) {
-	return rs.historicalDBCache.borrow(version, func() (*memiavl.DB, error) {
-		return loadAtVersion(rs.dir, rs.opts, rs.chainId, version)
-	})
+// versionView pins one committed DB for reads; call release exactly once.
+type versionView struct {
+	db      *memiavl.DB
+	mounted map[types.StoreKey]types.CommitStore
+	// commitInfo is nil for a historical DB; derive it from db when needed.
+	commitInfo *types.CommitInfo
+	release    func() error
 }
 
-// acquireForVersion returns the published snapshot, with a reference to release, when
-// version is 0 or its height, a nil snapshot for an older retained height, which callers
-// load from disk, and an error for any other height. mounted is the snapshot's stores.
-func (rs *Store) acquireForVersion(version int64) (*querySnapshot, map[types.StoreKey]types.CommitStore, error) {
+// openVersion pins the published snapshot when version is 0 or its height, or a cached
+// DB for an older retained height; any other height is an error.
+func (rs *Store) openVersion(version int64) (versionView, error) {
 	snap := rs.acquireQuerySnapshot()
 	if snap == nil {
-		return nil, nil, errors.Wrap(sdkerrors.ErrInvalidRequest, "store is not loaded")
+		return versionView{}, errors.Wrap(sdkerrors.ErrInvalidRequest, "store is not loaded")
 	}
 	latest := snap.lastCommitInfo.Version
 	if version == 0 || version == latest {
-		return snap, snap.stores, nil
+		return versionView{db: snap.db, mounted: snap.stores, commitInfo: snap.lastCommitInfo, release: snap.release}, nil
 	}
 	mounted, earliest := snap.stores, rs.earliestVersion(snap.db)
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
 	rs.releaseQuerySnapshot(snap)
 	// a load can't serve these heights, but would hold a loadSem slot through a full load attempt.
 	if version < earliest || version > latest {
-		return nil, nil, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d is outside the retained range %d..%d", version, earliest, latest)
+		return versionView{}, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d is outside the retained range %d..%d", version, earliest, latest)
 	}
-	return nil, mounted, nil
+	entry, err := rs.historicalDBCache.borrow(version, func() (*memiavl.DB, error) {
+		return loadAtVersion(rs.dir, rs.opts, rs.chainId, version)
+	})
+	if err != nil {
+		return versionView{}, err
+	}
+	release := func() error {
+		rs.historicalDBCache.release(entry)
+		return nil
+	}
+	return versionView{db: entry.db, mounted: mounted, release: release}, nil
 }
 
 // GetStore Implements interface MultiStore
@@ -1045,22 +1046,15 @@ func (rs *Store) GetStoreByName(name string) types.Store {
 func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 	version := req.Height
 
-	snap, _, err := rs.acquireForVersion(version)
+	view, err := rs.openVersion(version)
 	if err != nil {
 		return nil, err
 	}
-	var db *memiavl.DB
-	if snap != nil {
-		defer rs.releaseQuerySnapshot(snap)
-		db = snap.db
-	} else {
-		borrowedEntry, err := rs.borrowHistoricalDB(version)
-		if err != nil {
-			return nil, err
+	defer func() {
+		if err := view.release(); err != nil {
+			rs.logger.Error("failed to release query view", "err", err)
 		}
-		defer rs.historicalDBCache.release(borrowedEntry)
-		db = borrowedEntry.db
-	}
+	}()
 
 	path := req.Path
 	storeName, subpath, err := parsePath(path)
@@ -1071,7 +1065,7 @@ func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 	// db may be a historical snapshot whose store set differs from the
 	// currently-mounted keysByName (e.g. stores deleted or renamed by a
 	// later upgrade), so the snapshot's own tree set is authoritative.
-	tree := db.TreeByName(storeName)
+	tree := view.db.TreeByName(storeName)
 	if tree == nil {
 		if _, ok := rs.keysByName[storeName]; !ok {
 			return nil, errors.Wrapf(sdkerrors.ErrUnknownRequest, "no such store: %s", storeName)
@@ -1097,11 +1091,9 @@ func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 	}
 
 	// the published snapshot already holds its converted commit info.
-	var commitInfo *types.CommitInfo
-	if snap != nil {
-		commitInfo = snap.lastCommitInfo
-	} else {
-		commitInfo = rs.commitInfoFromDB(db)
+	commitInfo := view.commitInfo
+	if commitInfo == nil {
+		commitInfo = rs.commitInfoFromDB(view.db)
 	}
 
 	// Restore origin path and append proof op.

@@ -1554,7 +1554,7 @@ func TestSetInitialVersionRefreshesQuerySnapshot(t *testing.T) {
 	require.NoError(t, cms.(io.Closer).Close())
 }
 
-func TestReadPathsReleaseQuerySnapshot(t *testing.T) {
+func TestReadPathsReleasePinnedDBs(t *testing.T) {
 	rs, key := newLoadedStore(t, memiavl.Options{})
 	for _, v := range []string{"v1", "v2"} {
 		rs.GetKVStore(key).Set([]byte("k"), []byte(v))
@@ -1602,6 +1602,9 @@ func TestReadPathsReleaseQuerySnapshot(t *testing.T) {
 			}
 			// a leaked reference pins the snapshot's mmap and files after later reloads.
 			require.EqualValues(t, 1, rs.querySnapshot.Load().refs.Load(), "only the publish slot may hold it")
+			for height, refs := range cachedRefs(rs.historicalDBCache) {
+				require.Zero(t, refs, "cached DB at height %d is still borrowed", height)
+			}
 		})
 	}
 
