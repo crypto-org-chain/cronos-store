@@ -26,29 +26,52 @@ import (
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 )
 
-// querySnapshot is a copy-on-write view of committed state; latest-height reads
-// use it instead of rs.db, which Commit mutates in place.
-type querySnapshot struct {
-	// a copy of rs.db, so it stays open after rs.db closes, until refs reaches zero.
-	db             *memiavl.DB
-	lastCommitInfo *types.CommitInfo
-	// rs.stores when published; a reload replaces that field but never mutates the map.
-	stores map[types.StoreKey]types.CommitStore
-	// one for the publish slot plus one per reader; db is closed at zero.
-	refs atomic.Int64
+// pinnedDB is a committed read-only DB, closed when its last reference is released.
+type pinnedDB struct {
+	db         *memiavl.DB
+	commitInfo *types.CommitInfo
+	refs       atomic.Int64
 }
 
-func newQuerySnapshot(db *memiavl.DB, lastCommitInfo *types.CommitInfo, stores map[types.StoreKey]types.CommitStore) *querySnapshot {
-	snap := &querySnapshot{db: db, lastCommitInfo: lastCommitInfo, stores: stores}
-	snap.refs.Store(1)
-	return snap
+func newPinnedDB(db *memiavl.DB, commitInfo *types.CommitInfo) *pinnedDB {
+	p := &pinnedDB{db: db, commitInfo: commitInfo}
+	p.refs.Store(1)
+	return p
 }
 
-func (s *querySnapshot) release() error {
-	if s.refs.Add(-1) == 0 {
-		return s.db.Close()
+// tryAcquire fails once the last reference is gone, since the DB is then closed or closing.
+func (p *pinnedDB) tryAcquire() bool {
+	for n := p.refs.Load(); n > 0; n = p.refs.Load() {
+		if p.refs.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *pinnedDB) release() error {
+	switch n := p.refs.Add(-1); {
+	case n < 0:
+		panic(fmt.Sprintf("pinnedDB: release with refs=%d", n))
+	case n == 0:
+		return p.db.Close()
 	}
 	return nil
+}
+
+// querySnapshot is a copy-on-write view of committed state; latest-height reads
+// use it instead of rs.db, which Commit mutates in place. Its db is a copy of
+// rs.db, so it stays open after rs.db closes; the publish slot holds one reference.
+type querySnapshot struct {
+	pinnedDB
+	// rs.stores when published; a reload replaces that field but never mutates the map.
+	stores map[types.StoreKey]types.CommitStore
+}
+
+func newQuerySnapshot(db *memiavl.DB, commitInfo *types.CommitInfo, stores map[types.StoreKey]types.CommitStore) *querySnapshot {
+	snap := &querySnapshot{pinnedDB: pinnedDB{db: db, commitInfo: commitInfo}, stores: stores}
+	snap.refs.Store(1)
+	return snap
 }
 
 const CommitInfoFileName = "commit_infos"
@@ -144,10 +167,8 @@ func (rs *Store) acquireQuerySnapshot() *querySnapshot {
 		if snap == nil {
 			return nil
 		}
-		for n := snap.refs.Load(); n > 0; n = snap.refs.Load() {
-			if snap.refs.CompareAndSwap(n, n+1) {
-				return snap
-			}
+		if snap.tryAcquire() {
+			return snap
 		}
 		// released between Load and CompareAndSwap: a newer one, or nil on close, is published.
 	}
@@ -155,7 +176,7 @@ func (rs *Store) acquireQuerySnapshot() *querySnapshot {
 
 func (rs *Store) latestCommitInfo() *types.CommitInfo {
 	if snap := rs.querySnapshot.Load(); snap != nil {
-		return snap.lastCommitInfo
+		return snap.commitInfo
 	}
 	return nil
 }
@@ -354,11 +375,8 @@ func (rs *Store) CacheMultiStoreWithVersion(version int64) (types.CacheMultiStor
 
 // versionView pins one committed DB for reads; call release exactly once.
 type versionView struct {
-	db      *memiavl.DB
+	*pinnedDB
 	mounted map[types.StoreKey]types.CommitStore
-	// commitInfo is nil for a historical DB; derive it from db when needed.
-	commitInfo *types.CommitInfo
-	release    func() error
 }
 
 // openVersion pins the published snapshot when version is 0 or its height, or a cached
@@ -368,28 +386,31 @@ func (rs *Store) openVersion(version int64) (versionView, error) {
 	if snap == nil {
 		return versionView{}, errors.Wrap(sdkerrors.ErrInvalidRequest, "store is not loaded")
 	}
-	latest := snap.lastCommitInfo.Version
+	latest := snap.commitInfo.Version
 	if version == 0 || version == latest {
-		return versionView{db: snap.db, mounted: snap.stores, commitInfo: snap.lastCommitInfo, release: snap.release}, nil
+		return versionView{&snap.pinnedDB, snap.stores}, nil
 	}
 	mounted, earliest := snap.stores, rs.earliestVersion(snap.db)
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
 	rs.releaseQuerySnapshot(snap)
-	// a load can't serve these heights, but would hold a loadSem slot through a full load attempt.
+	if err := rs.historicalDBCache.evictBelow(earliest); err != nil {
+		rs.logger.Error("failed to close pruned historical DB", "err", err)
+	}
+	// reject before borrowing: a load for these heights reads a full snapshot only to fail.
 	if version < earliest || version > latest {
 		return versionView{}, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d is outside the retained range %d..%d", version, earliest, latest)
 	}
-	entry, err := rs.historicalDBCache.borrow(version, func() (*memiavl.DB, error) {
-		return loadAtVersion(rs.dir, rs.opts, rs.chainId, version)
+	pinned, err := rs.historicalDBCache.borrow(version, func() (*pinnedDB, error) {
+		db, err := loadAtVersion(rs.dir, rs.opts, rs.chainId, version)
+		if err != nil {
+			return nil, err
+		}
+		return newPinnedDB(db, rs.commitInfoFromDB(db)), nil
 	})
 	if err != nil {
 		return versionView{}, err
 	}
-	release := func() error {
-		rs.historicalDBCache.release(entry)
-		return nil
-	}
-	return versionView{db: entry.db, mounted: mounted, release: release}, nil
+	return versionView{pinned, mounted}, nil
 }
 
 // GetStore Implements interface MultiStore
@@ -876,14 +897,8 @@ func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 		return nil, errors.Wrap(sdkerrors.ErrInvalidRequest, "proof is unexpectedly empty; ensure height has not been pruned")
 	}
 
-	// the published snapshot already holds its converted commit info.
-	commitInfo := view.commitInfo
-	if commitInfo == nil {
-		commitInfo = rs.commitInfoFromDB(view.db)
-	}
-
 	// Restore origin path and append proof op.
-	res.ProofOps.Ops = append(res.ProofOps.Ops, commitInfo.ProofOp(storeName))
+	res.ProofOps.Ops = append(res.ProofOps.Ops, view.commitInfo.ProofOp(storeName))
 
 	return res, nil
 }

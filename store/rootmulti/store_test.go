@@ -582,8 +582,16 @@ func TestCacheMultiStoreWithVersionCloser(t *testing.T) {
 	require.Nil(t, cms2.GetKVStore(key).Get([]byte("k2")))
 	require.Equal(t, []byte("v"), cms2.GetKVStore(key).Get([]byte("k")))
 
+	rs.historicalDBCache.mu.Lock()
+	held := rs.historicalDBCache.entries[0].db
+	rs.historicalDBCache.mu.Unlock()
+	require.NoError(t, rs.LoadLatestVersion())
+	require.Empty(t, cachedRefs(rs.historicalDBCache), "a reload must drop the cached DB")
+	require.Equal(t, []byte("v"), cms2.GetKVStore(key).Get([]byte("k")), "a store borrowed before the reload must stay readable")
+
 	require.NoError(t, cms2.(io.Closer).Close())
-	require.Equal(t, map[int64]int{1: 0}, cachedRefs(rs.historicalDBCache))
+	require.Zero(t, held.refs.Load())
+	require.Empty(t, held.db.Trees(), "the last close after a reload must close the DB")
 }
 
 // With every load slot held, a request that tried to load would block instead of returning.

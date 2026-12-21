@@ -10,21 +10,17 @@ import (
 
 const defaultHistoricalDBCacheSize = 4
 
-// historicalDBEntry is a cached read-only *memiavl.DB, ref-counted so it's
-// only closed once every borrow() has a matching release().
+// historicalDBEntry is a cached DB; the cache holds one of its references while listed.
 type historicalDBEntry struct {
 	version int64
-	db      *memiavl.DB
-	refs    int  // active borrows
-	evicted bool // removed from the LRU index but still held by a borrow
+	db      *pinnedDB
 }
 
-// historicalDBCache is a small bounded LRU cache of read-only *memiavl.DB
-// instances keyed by version.
+// historicalDBCache is a small bounded LRU cache of read-only DBs keyed by version.
 type historicalDBCache struct {
 	mu      sync.Mutex
 	maxSize int
-	entries []*historicalDBEntry // index 0 is most-recently used
+	entries []historicalDBEntry // index 0 is most-recently used
 	loading map[int64]*historicalDBLoad
 	closed  bool
 	loadSem chan struct{} // bounds concurrent slow-path loads to maxSize
@@ -34,8 +30,8 @@ type historicalDBCache struct {
 // version wait on instead of each loading their own copy.
 type historicalDBLoad struct {
 	done    chan struct{}
-	waiters int // borrowers joining the loader; each gets a ref on success
-	entry   *historicalDBEntry
+	waiters int // borrowers joining the loader; each gets a reference on success
+	db      *pinnedDB
 	err     error
 }
 
@@ -55,52 +51,51 @@ func newHistoricalDBCache(maxSize int) *historicalDBCache {
 	}
 }
 
-// lookup returns the cached entry for version and moves it to the front
-// (MRU), incrementing its ref count. Returns nil if not cached. Caller must
-// hold c.mu.
-func (c *historicalDBCache) lookup(version int64) *historicalDBEntry {
+// lookup moves version's entry to the front (MRU) and takes a reference on it.
+// Caller must hold c.mu.
+func (c *historicalDBCache) lookup(version int64) *pinnedDB {
 	for i, e := range c.entries {
 		if e.version == version {
-			e.refs++
-			copy(c.entries[1:i+1], c.entries[0:i]) // move to front (MRU)
+			e.db.refs.Add(1) // the cache's own reference keeps it above zero
+			copy(c.entries[1:i+1], c.entries[0:i])
 			c.entries[0] = e
-			return e
+			return e.db
 		}
 	}
 	return nil
 }
 
-// borrow returns the cached entry for version, loading it via load() if it is
-// not already cached. Concurrent misses for one version share a single load.
-// The caller MUST call release() when done. load must return a non-nil DB when err is nil.
-func (c *historicalDBCache) borrow(version int64, load func() (*memiavl.DB, error)) (*historicalDBEntry, error) {
+// borrow returns version's DB with a reference the caller must release, loading it
+// if it is not cached. Concurrent misses for one version share a single load.
+// load returns a DB holding one reference, which the cache takes over.
+func (c *historicalDBCache) borrow(version int64, load func() (*pinnedDB, error)) (*pinnedDB, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return nil, errHistoricalDBCacheClosed
 	}
-	if e := c.lookup(version); e != nil {
+	if db := c.lookup(version); db != nil {
 		c.mu.Unlock()
-		return e, nil
+		return db, nil
 	}
 	if call, ok := c.loading[version]; ok {
 		call.waiters++
 		c.mu.Unlock()
 		<-call.done
-		return call.entry, call.err
+		return call.db, call.err
 	}
 	call := &historicalDBLoad{done: make(chan struct{})}
 	c.loading[version] = call
 	c.mu.Unlock()
 
 	c.fill(version, call, load)
-	return call.entry, call.err
+	return call.db, call.err
 }
 
 // fill loads outside c.mu so slow I/O doesn't block other borrowers, and
 // publishes the result to every waiter even if load panics.
-func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load func() (*memiavl.DB, error)) {
-	var db *memiavl.DB
+func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load func() (*pinnedDB, error)) {
+	var db *pinnedDB
 	call.err = errHistoricalDBLoadAborted // kept if load panics
 	defer func() {
 		c.mu.Lock()
@@ -110,20 +105,22 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 		if current {
 			delete(c.loading, version)
 		}
-		refs := 1 + call.waiters
 		switch {
 		case call.err != nil:
 		case c.closed:
 			call.err = errHistoricalDBCacheClosed
 		case !current:
-			// invalidated mid-load: this DB may map unlinked files, so only its waiters get it.
-			call.entry = &historicalDBEntry{version: version, db: db, refs: refs, evicted: true}
+			// invalidated mid-load: this DB may map unlinked files, so only its borrowers get it.
+			db.refs.Add(int64(call.waiters))
+			call.db = db
 		default:
-			call.entry = c.insert(version, db, refs)
+			db.refs.Add(int64(1 + call.waiters))
+			c.insert(version, db)
+			call.db = db
 		}
 		c.mu.Unlock()
-		if call.entry == nil && db != nil {
-			_ = db.Close()
+		if call.db == nil && db != nil {
+			_ = db.release()
 		}
 		close(call.done)
 	}()
@@ -137,46 +134,20 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 }
 
 // insert evicts the LRU entry when full. Caller must hold c.mu.
-func (c *historicalDBCache) insert(version int64, db *memiavl.DB, refs int) *historicalDBEntry {
+func (c *historicalDBCache) insert(version int64, db *pinnedDB) {
 	if len(c.entries) >= c.maxSize {
 		oldest := c.entries[len(c.entries)-1]
 		c.entries = c.entries[:len(c.entries)-1]
-		oldest.evicted = true
-		if oldest.refs == 0 {
-			_ = oldest.db.Close()
-		}
-		// if refs > 0, release() closes it once the last borrower is done.
+		_ = oldest.db.release() // borrowers still holding it keep it open
 	}
-
-	entry := &historicalDBEntry{version: version, db: db, refs: refs}
-	c.entries = append([]*historicalDBEntry{entry}, c.entries...) // prepend as MRU
-	return entry
+	c.entries = append([]historicalDBEntry{{version, db}}, c.entries...)
 }
 
-// release decrements the ref count and closes the DB if it was evicted and
-// this was the last borrow.
-func (c *historicalDBCache) release(e *historicalDBEntry) {
-	if e == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if e.refs <= 0 {
-		panic(fmt.Sprintf("historicalDBCache: release called on entry with refs=%d", e.refs))
-	}
-	e.refs--
-	if e.refs == 0 && e.evicted {
-		_ = e.db.Close()
-	}
-}
-
-// close drains the cache; entries still borrowed are closed by release() once
-// their last borrower is done.
 func (c *historicalDBCache) close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
-	return c.evictAllLocked()
+	return c.evictLocked(evictAll)
 }
 
 // invalidate drains the cache and makes in-flight loads serve their result uncached,
@@ -185,21 +156,31 @@ func (c *historicalDBCache) invalidate() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	clear(c.loading) // later borrowers start a fresh load instead of joining one over the old files
-	return c.evictAllLocked()
+	return c.evictLocked(evictAll)
 }
 
-// evictAllLocked closes unborrowed entries; borrowed ones close on release.
-func (c *historicalDBCache) evictAllLocked() error {
+// evictBelow drops pruned heights, which reads reject, so they stop pinning deleted snapshot files; only historical reads call it.
+func (c *historicalDBCache) evictBelow(earliest int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.evictLocked(func(e historicalDBEntry) bool { return e.version < earliest })
+}
+
+func evictAll(historicalDBEntry) bool { return true }
+
+// evictLocked drops the cache's reference to the entries drop selects; borrowed ones close on their last release.
+func (c *historicalDBCache) evictLocked(drop func(historicalDBEntry) bool) error {
 	var errs []error
+	kept := c.entries[:0]
 	for _, e := range c.entries {
-		e.evicted = true
-		if e.refs == 0 {
-			if err := e.db.Close(); err != nil {
-				errs = append(errs, err)
-			}
+		if drop(e) {
+			errs = append(errs, e.db.release())
+		} else {
+			kept = append(kept, e)
 		}
 	}
-	c.entries = nil
+	clear(c.entries[len(kept):])
+	c.entries = kept
 	return stderrors.Join(errs...)
 }
 
