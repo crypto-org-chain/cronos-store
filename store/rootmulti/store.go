@@ -76,7 +76,7 @@ func newHistoricalDBCache(maxSize int, logger log.Logger) *historicalDBCache {
 	}
 }
 
-// closeLogged logs instead of returning: these closes are side effects of another borrower's call, which can't act on the error.
+// closeLogged logs instead of returning: these closes are cache housekeeping, not the outcome of the call that triggers them.
 func (c *historicalDBCache) closeLogged(db *memiavl.DB) {
 	if err := db.Close(); err != nil {
 		c.logger.Error("failed to close historical DB", "err", err)
