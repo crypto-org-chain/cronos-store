@@ -118,7 +118,7 @@ func OpenVersionDBForReadOnly(dir string, errorIfWalFileExists bool) (*grocksdb.
 
 // OpenVersionDBAndTrimHistory opens versiondb similar to `OpenVersionDB`,
 // but it also trim the versions newer than target one, can be used for rollback.
-// The options the db is opened with stay allocated for the life of the process.
+// The options the db is opened with stay allocated for the life of the process; no Store variant frees them.
 func OpenVersionDBAndTrimHistory(dir string, version int64) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
 	var ts [TimestampSize]byte
 	binary.LittleEndian.PutUint64(ts[:], uint64(version))

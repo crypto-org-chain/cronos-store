@@ -527,6 +527,7 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer versionDB.Close()
 			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
 				return err
 			}
