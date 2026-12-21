@@ -951,17 +951,27 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 		return err
 	}
 	commit := func(t *testing.T, rs *Store, initialVersion int64) {
+		t.Helper()
 		require.NoError(t, rs.SetInitialVersion(initialVersion))
 		rs.Commit()
 		rs.Commit()
 	}
 	latestPlus := func(n int64) func(*testing.T, *Store) int64 {
-		return func(t *testing.T, rs *Store) int64 { commit(t, rs, 1); return rs.LatestVersion() + n }
+		return func(t *testing.T, rs *Store) int64 {
+			t.Helper()
+			commit(t, rs, 1)
+			return rs.LatestVersion() + n
+		}
 	}
 	fixed := func(initialVersion, height int64) func(*testing.T, *Store) int64 {
-		return func(t *testing.T, rs *Store) int64 { commit(t, rs, initialVersion); return height }
+		return func(t *testing.T, rs *Store) int64 {
+			t.Helper()
+			commit(t, rs, initialVersion)
+			return height
+		}
 	}
 	belowPrunedSnapshot := func(t *testing.T, rs *Store) int64 {
+		t.Helper()
 		// memiavl switches to a finished snapshot rewrite, and prunes, only on a later commit.
 		require.Eventually(t, func() bool {
 			rs.Commit()
