@@ -74,7 +74,9 @@ func (s *CompactSuite) writeHistory(dir string) {
 	store, err := NewStore(dir)
 	s.Require().NoError(err)
 	defer store.Close()
-	s.Require().NoError(store.db.IngestExternalFileCF(store.cfHandle, sstPaths, grocksdb.NewDefaultIngestExternalFileOptions()))
+	ingestOpts := grocksdb.NewDefaultIngestExternalFileOptions()
+	defer ingestOpts.Destroy()
+	s.Require().NoError(store.db.IngestExternalFileCF(store.cfHandle, sstPaths, ingestOpts))
 	var changeSet []*types.StoreKVPair
 	for i := 0; i < historyKeys; i++ {
 		if !rewrittenLater(i) {

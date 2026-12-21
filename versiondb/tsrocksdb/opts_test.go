@@ -114,6 +114,8 @@ func (s *OptsSuite) ingest(dir string, key, value []byte) {
 
 	store, err := NewStore(dir)
 	s.Require().NoError(err)
-	s.Require().NoError(store.db.IngestExternalFileCF(store.cfHandle, []string{sstPath}, grocksdb.NewDefaultIngestExternalFileOptions()))
+	ingestOpts := grocksdb.NewDefaultIngestExternalFileOptions()
+	defer ingestOpts.Destroy()
+	s.Require().NoError(store.db.IngestExternalFileCF(store.cfHandle, []string{sstPath}, ingestOpts))
 	s.Require().NoError(store.Close())
 }
