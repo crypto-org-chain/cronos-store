@@ -549,18 +549,7 @@ func TestHistoricalDBCacheReuse(t *testing.T) {
 		cache.release(e)
 	}
 
-	// Entry should still be in the cache (not evicted) with refs==0.
-	cache.mu.Lock()
-	found := false
-	for _, e := range cache.entries {
-		if e.version == targetVersion {
-			found = true
-			require.Equal(t, 0, e.refs)
-			require.False(t, e.evicted)
-		}
-	}
-	cache.mu.Unlock()
-	require.True(t, found, "entry should still be in cache after all releases")
+	require.Equal(t, map[int64]int{targetVersion: 0}, cachedRefs(cache), "entry should stay cached, unborrowed, after all releases")
 }
 
 // TestHistoricalDBCacheEviction verifies that when more than maxSize distinct
