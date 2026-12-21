@@ -52,14 +52,14 @@ func (s *OptsSuite) TestBlockTableOptionsOutliveHandles() {
 		write func(dir string, key, value []byte)
 		open  func(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error)
 	}{
-		{"flush, read-write", s.flush, OpenVersionDB},
-		{"flush, read-only", s.flush, func(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
+		{"OpenVersionDB reads a flushed file", s.flush, OpenVersionDB},
+		{"OpenVersionDBForReadOnly reads a flushed file", s.flush, func(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
 			return OpenVersionDBForReadOnly(dir, false)
 		}},
-		{"flush, trim history", s.flush, func(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
+		{"OpenVersionDBAndTrimHistory reads a flushed file", s.flush, func(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
 			return OpenVersionDBAndTrimHistory(dir, 1)
 		}},
-		{"sst writer, read-write", s.ingest, OpenVersionDB},
+		{"OpenVersionDB reads an ingested sst writer file", s.ingest, OpenVersionDB},
 	}
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
@@ -101,7 +101,11 @@ func (s *OptsSuite) ingest(dir string, key, value []byte) {
 	var ts [TimestampSize]byte
 	binary.LittleEndian.PutUint64(ts[:], 1)
 	sstPath := filepath.Join(s.T().TempDir(), "versiondb.sst")
-	w := grocksdb.NewSSTFileWriter(grocksdb.NewDefaultEnvOptions(), NewVersionDBOpts(true))
+	envOpts := grocksdb.NewDefaultEnvOptions()
+	defer envOpts.Destroy()
+	opts := NewVersionDBOpts(true)
+	defer opts.Destroy()
+	w := grocksdb.NewSSTFileWriter(envOpts, opts)
 	defer w.Destroy()
 	s.Require().NoError(w.Open(sstPath))
 	s.Require().NoError(w.PutWithTS(prependStoreKey(testStoreKey, key), ts[:], value))

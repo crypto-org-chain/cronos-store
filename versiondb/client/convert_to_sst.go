@@ -126,7 +126,11 @@ func convertSingleStore(store, changeSetDir, sstDir string, sstFileSize uint64, 
 		return nil
 	}
 
-	sstWriter := newSSTFileWriter()
+	envOpts := grocksdb.NewDefaultEnvOptions()
+	defer envOpts.Destroy()
+	opts := tsrocksdb.NewVersionDBOpts(true)
+	defer opts.Destroy()
+	sstWriter := grocksdb.NewSSTFileWriter(envOpts, opts)
 	defer sstWriter.Destroy()
 
 	sstSeq := 0
@@ -195,11 +199,6 @@ func scanChangeSetFiles(changeSetDir, store string) ([]FileWithVersion, error) {
 // sstFileName inserts the seq integer into the base file name
 func sstFileName(store string, seq int) string {
 	return fmt.Sprintf("%s-%d%s", store, seq, SSTFileExtension)
-}
-
-func newSSTFileWriter() *grocksdb.SSTFileWriter {
-	envOpts := grocksdb.NewDefaultEnvOptions()
-	return grocksdb.NewSSTFileWriter(envOpts, tsrocksdb.NewVersionDBOpts(true))
 }
 
 // encodeSorterItem encode kv-pair for use in external sorter.
