@@ -72,7 +72,7 @@ func (node *MemNode) Mutate(version, cowVersion uint32) *MemNode {
 	return n
 }
 
-// SafeHash copies the hash because Mutate rehashes in place, overwriting what Hash returned.
+// SafeHash copies the hash because the next Hash after Mutate overwrites the bytes Hash returned.
 func (node *MemNode) SafeHash() []byte {
 	return bytes.Clone(node.Hash())
 }
