@@ -26,6 +26,7 @@ func IngestVersionDBSSTCmd() *cobra.Command {
 			}
 			if len(args) > 1 {
 				ingestOpts := grocksdb.NewDefaultIngestExternalFileOptions()
+				defer ingestOpts.Destroy()
 				ingestOpts.SetMoveFiles(moveFiles)
 				if err := db.IngestExternalFileCF(cfHandle, args[1:], ingestOpts); err != nil {
 					return err

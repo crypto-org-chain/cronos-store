@@ -40,19 +40,22 @@ func init() {
 type Store struct {
 	db       *grocksdb.DB
 	cfHandle *grocksdb.ColumnFamilyHandle
+	// nil unless the store opened db itself; freed after db closes
+	cfOpts *grocksdb.Options
 
 	// see: https://github.com/crypto-org-chain/cronos-store/issues/1683
 	skipVersionZero bool
 }
 
 func NewStore(dir string) (Store, error) {
-	db, cfHandle, err := OpenVersionDB(dir)
+	db, cfHandle, cfOpts, err := openVersionDB(dir, newDefaultDBOpts())
 	if err != nil {
 		return Store{}, err
 	}
 	return Store{
 		db:       db,
 		cfHandle: cfHandle,
+		cfOpts:   cfOpts,
 	}, nil
 }
 
@@ -244,6 +247,9 @@ func (s Store) Flush() error {
 func (s Store) Close() error {
 	s.cfHandle.Destroy()
 	s.db.Close()
+	if s.cfOpts != nil {
+		s.cfOpts.Destroy()
+	}
 	return nil
 }
 

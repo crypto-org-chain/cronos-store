@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/crypto-org-chain/cronos-store/versiondb"
@@ -90,6 +91,59 @@ func (s *OptsSuite) TestBlockTableOptionsOutliveHandles() {
 			s.Require().NotContains(props, "filter block size=0;", "sst file has no filter block")
 		})
 	}
+}
+
+// The open db keeps a raw pointer to the comparator its versiondb options own, so they must outlive it.
+func (s *OptsSuite) TestStoreFreesVersionDBOptsOnClose() {
+	testCases := []struct {
+		name     string
+		open     func(dir string) (Store, error)
+		ownsOpts bool
+	}{
+		{"NewStore", NewStore, true},
+		{"NewStoreWithDB", func(dir string) (Store, error) {
+			db, cfHandle, err := OpenVersionDB(dir)
+			return NewStoreWithDB(db, cfHandle), err
+		}, false},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			store, err := tc.open(s.T().TempDir())
+			s.Require().NoError(err)
+			s.Require().Equal(tc.ownsOpts, store.cfOpts != nil)
+
+			key := []byte("k")
+			for version := int64(1); version <= 3; version++ {
+				s.Require().NoError(store.PutAtVersion(version, []*types.StoreKVPair{
+					{StoreKey: testStoreKey, Key: key, Value: []byte{byte(version)}},
+				}))
+				s.Require().NoError(store.Flush())
+			}
+			compactOpts := grocksdb.NewCompactRangeOptions()
+			defer compactOpts.Destroy()
+			store.db.CompactRangeCFOpt(store.cfHandle, grocksdb.Range{}, compactOpts)
+
+			version := int64(2)
+			value, err := store.GetAtVersion(testStoreKey, key, &version)
+			s.Require().NoError(err)
+			s.Require().Equal([]byte{2}, value)
+			it, err := store.ReverseIteratorAtVersion(testStoreKey, nil, nil, nil)
+			s.Require().NoError(err)
+			s.Require().True(it.Valid())
+			s.Require().Equal([]byte{3}, it.Value())
+			s.Require().NoError(it.Close())
+
+			s.Require().NoError(store.Close())
+			if tc.ownsOpts {
+				s.Require().True(optsDestroyed(store.cfOpts), "versiondb options not freed on Close")
+			}
+		})
+	}
+}
+
+// optsDestroyed reads grocksdb's unexported C handle, which Destroy sets to nil.
+func optsDestroyed(opts *grocksdb.Options) bool {
+	return reflect.ValueOf(opts).Elem().FieldByName("c").IsNil()
 }
 
 func (s *OptsSuite) flush(dir string, key, value []byte) {

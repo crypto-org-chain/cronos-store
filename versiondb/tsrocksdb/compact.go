@@ -13,13 +13,14 @@ func CompactVersionDB(dir string, rateBytesPerSec int64) (before, after uint64, 
 	if rateBytesPerSec < 0 {
 		return 0, 0, fmt.Errorf("negative rate limit: %d", rateBytesPerSec)
 	}
-	db, cfHandle, err := openVersionDB(dir, compactionDBOpts(rateBytesPerSec))
+	db, cfHandle, cfOpts, err := openVersionDB(dir, compactionDBOpts(rateBytesPerSec))
 	if err != nil {
 		return 0, 0, fmt.Errorf("open versiondb: %w", err)
 	}
 	defer func() {
 		cfHandle.Destroy()
 		db.Close()
+		cfOpts.Destroy()
 	}()
 
 	before, err = liveSSTFilesSize(db, cfHandle)

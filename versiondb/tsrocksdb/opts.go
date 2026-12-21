@@ -64,22 +64,42 @@ func NewVersionDBOpts(sstFileWriter bool) *grocksdb.Options {
 // OpenVersionDB opens versiondb, the default column family is used for metadata,
 // actually key-value pairs are stored on another column family named with "versiondb",
 // which has user-defined timestamp enabled.
+// The versiondb column family options stay allocated for the life of the process, use NewStore to free them on Close.
 func OpenVersionDB(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
+	db, cfHandle, _, err := openVersionDB(dir, newDefaultDBOpts())
+	return db, cfHandle, err
+}
+
+func newDefaultDBOpts() *grocksdb.Options {
 	opts := grocksdb.NewDefaultOptions()
 	opts.SetCreateIfMissing(true)
 	opts.SetCreateIfMissingColumnFamilies(true)
-	return openVersionDB(dir, opts)
+	return opts
 }
 
-func openVersionDB(dir string, opts *grocksdb.Options) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
-	db, cfHandles, err := grocksdb.OpenDbColumnFamilies(
-		opts, dir, []string{defaultCFName, VersionDBCFName},
-		[]*grocksdb.Options{opts, NewVersionDBOpts(false)},
-	)
+func openVersionDB(dir string, opts *grocksdb.Options) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, *grocksdb.Options, error) {
+	return openWithVersionDBOpts(opts, func(cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
+		return grocksdb.OpenDbColumnFamilies(opts, dir, []string{defaultCFName, VersionDBCFName}, cfOpts)
+	})
+}
+
+// openWithVersionDBOpts consumes opts and returns the versiondb column family options, which the caller must destroy after db.Close:
+// the open db keeps a raw pointer to the comparator they own.
+func openWithVersionDBOpts(
+	opts *grocksdb.Options,
+	open func(cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error),
+) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, *grocksdb.Options, error) {
+	// the open db copies these options and holds no raw pointer into them
+	defer opts.Destroy()
+	cfOpts := NewVersionDBOpts(false)
+	db, cfHandles, err := open([]*grocksdb.Options{opts, cfOpts})
 	if err != nil {
-		return nil, nil, err
+		cfOpts.Destroy()
+		return nil, nil, nil, err
 	}
-	return db, cfHandles[1], nil
+	// the db keeps its own handle for the default column family
+	cfHandles[0].Destroy()
+	return db, cfHandles[1], cfOpts, nil
 }
 
 func compactionDBOpts(rateBytesPerSec int64) *grocksdb.Options {
@@ -94,35 +114,27 @@ func compactionDBOpts(rateBytesPerSec int64) *grocksdb.Options {
 }
 
 // OpenVersionDBForReadOnly open versiondb in readonly mode
+// The versiondb column family options stay allocated for the life of the process.
 func OpenVersionDBForReadOnly(dir string, errorIfWalFileExists bool) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
 	opts := grocksdb.NewDefaultOptions()
-	db, cfHandles, err := grocksdb.OpenDbForReadOnlyColumnFamilies(
-		opts, dir, []string{defaultCFName, VersionDBCFName},
-		[]*grocksdb.Options{opts, NewVersionDBOpts(false)},
-		errorIfWalFileExists,
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-	return db, cfHandles[1], nil
+	db, cfHandle, _, err := openWithVersionDBOpts(opts, func(cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
+		return grocksdb.OpenDbForReadOnlyColumnFamilies(
+			opts, dir, []string{defaultCFName, VersionDBCFName}, cfOpts, errorIfWalFileExists,
+		)
+	})
+	return db, cfHandle, err
 }
 
 // OpenVersionDBAndTrimHistory opens versiondb similar to `OpenVersionDB`,
 // but it also trim the versions newer than target one, can be used for rollback.
+// The versiondb column family options stay allocated for the life of the process.
 func OpenVersionDBAndTrimHistory(dir string, version int64) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
 	var ts [TimestampSize]byte
 	binary.LittleEndian.PutUint64(ts[:], uint64(version))
 
-	opts := grocksdb.NewDefaultOptions()
-	opts.SetCreateIfMissing(true)
-	opts.SetCreateIfMissingColumnFamilies(true)
-	db, cfHandles, err := grocksdb.OpenDbAndTrimHistory(
-		opts, dir, []string{defaultCFName, VersionDBCFName},
-		[]*grocksdb.Options{opts, NewVersionDBOpts(false)},
-		ts[:],
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-	return db, cfHandles[1], nil
+	opts := newDefaultDBOpts()
+	db, cfHandle, _, err := openWithVersionDBOpts(opts, func(cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
+		return grocksdb.OpenDbAndTrimHistory(opts, dir, []string{defaultCFName, VersionDBCFName}, cfOpts, ts[:])
+	})
+	return db, cfHandle, err
 }
