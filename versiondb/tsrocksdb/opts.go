@@ -89,7 +89,7 @@ func openWithVersionDBOpts(
 	opts *grocksdb.Options,
 	open func(opts *grocksdb.Options, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error),
 ) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, *grocksdb.Options, error) {
-	// safe while opts sets no comparator, merge operator or env: the open db copies the rest
+	// safe only while opts sets no comparator, prefix extractor, compaction filter, merge operator or env, which the db would still point to
 	defer opts.Destroy()
 	cfOpts := NewVersionDBOpts(false)
 	db, cfHandles, err := open(opts, []*grocksdb.Options{opts, cfOpts})
