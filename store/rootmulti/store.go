@@ -207,7 +207,7 @@ func (c *historicalDBCache) invalidate() error {
 	return c.evictLocked(evictAll)
 }
 
-// evictBelow drops entries for heights pruned below earliest, which reads reject, so they'd only pin deleted snapshot files.
+// evictBelow drops pruned heights, which reads reject, so they stop pinning deleted snapshot files; only historical reads call it.
 func (c *historicalDBCache) evictBelow(earliest int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -216,7 +216,7 @@ func (c *historicalDBCache) evictBelow(earliest int64) error {
 
 func evictAll(*historicalDBEntry) bool { return true }
 
-// evictLocked unlists the entries drop selects and closes the unborrowed ones; borrowed ones close on release.
+// evictLocked closes the unborrowed entries drop selects; borrowed ones close on release.
 func (c *historicalDBCache) evictLocked(drop func(*historicalDBEntry) bool) error {
 	var errs []error
 	kept := c.entries[:0]
