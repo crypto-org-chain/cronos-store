@@ -177,7 +177,7 @@ func (s Store) iteratorAtVersion(storeKey string, start, end []byte, version *in
 		return nil, errKeyEmpty
 	}
 
-	return newRocksDBIterator(s.db, s.cfHandle, version, storePrefix(storeKey), start, end, reverse, s.skipVersionZero), nil
+	return s.newIterator(storeKey, start, end, version, reverse), nil
 }
 
 // FeedChangeSet is used to migrate legacy change sets into versiondb
@@ -370,11 +370,7 @@ func newTSReadOptions(version *int64) *grocksdb.ReadOptions {
 	return readOpts
 }
 
-func storePrefix(storeKey string) []byte {
-	return prependStoreKey(storeKey, nil)
-}
-
-// prependStoreKey prepends storeKey to the key
+// prependStoreKey returns key with its StorePrefixTpl prefix in a new slice.
 func prependStoreKey(storeKey string, key []byte) []byte {
 	return appendStoreKey(make([]byte, 0, len(storeKeyHead)+len(storeKey)+len(storeKeySep)+len(key)), storeKey, key)
 }
@@ -385,13 +381,6 @@ func appendStoreKey(dst []byte, storeKey string, key []byte) []byte {
 	dst = append(dst, storeKey...)
 	dst = append(dst, storeKeySep...)
 	return append(dst, key...)
-}
-
-func cloneAppend(bz, tail []byte) (res []byte) {
-	res = make([]byte, len(bz)+len(tail))
-	copy(res, bz)
-	copy(res[len(bz):], tail)
-	return res
 }
 
 // Returns a slice of the same length (big endian)
@@ -416,21 +405,4 @@ func cpIncr(bz []byte) (ret []byte) {
 		}
 	}
 	return nil
-}
-
-// iterateWithPrefix calculate the acual iterate range
-func iterateWithPrefix(prefix, begin, end []byte) ([]byte, []byte) {
-	if len(prefix) == 0 {
-		return begin, end
-	}
-
-	begin = cloneAppend(prefix, begin)
-
-	if end == nil {
-		end = cpIncr(prefix)
-	} else {
-		end = cloneAppend(prefix, end)
-	}
-
-	return begin, end
 }

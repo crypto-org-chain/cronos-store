@@ -9,7 +9,8 @@ import (
 
 type rocksDBIterator struct {
 	source *grocksdb.Iterator
-	prefix []byte
+	// prefixLen is the store key prefix length stripped from source keys.
+	prefixLen int
 	// start, end are the caller's unprefixed bounds; rocksdb enforces the prefixed ones set on readOpts.
 	start, end []byte
 	isReverse  bool
@@ -20,7 +21,7 @@ type rocksDBIterator struct {
 	// readOpts must outlive source, which keeps pointers to its timestamp and iterate bounds.
 	readOpts *grocksdb.ReadOptions
 
-	// valid, key and value describe the current entry; value is copied out on the first Value call.
+	// valid, key and value describe the current entry; key and value are copied out on their first call.
 	valid      bool
 	key, value []byte
 
@@ -31,13 +32,21 @@ type rocksDBIterator struct {
 
 var _ versiondb.Iterator = (*rocksDBIterator)(nil)
 
-// newRocksDBIterator bounds its own ReadOptions to prefix+[start, end), so rocksdb skips other stores and deleted tails.
-func newRocksDBIterator(db *grocksdb.DB, cf *grocksdb.ColumnFamilyHandle, version *int64, prefix, start, end []byte, isReverse, skipVersionZero bool) *rocksDBIterator {
+// newIterator bounds its own ReadOptions to the store's [start, end), so rocksdb skips other stores and deleted tails.
+func (s Store) newIterator(storeKey string, start, end []byte, version *int64, isReverse bool) *rocksDBIterator {
+	lower := prependStoreKey(storeKey, start)
+	prefixLen := len(lower) - len(start)
+	var upper []byte
+	if end == nil {
+		upper = cpIncr(lower[:prefixLen])
+	} else {
+		upper = prependStoreKey(storeKey, end)
+	}
+
 	readOpts := newTSReadOptions(version)
-	lower, upper := iterateWithPrefix(prefix, start, end)
 	readOpts.SetIterateLowerBound(lower)
 	readOpts.SetIterateUpperBound(upper)
-	source := db.NewIteratorCF(readOpts, cf)
+	source := s.db.NewIteratorCF(readOpts, s.cfHandle)
 	if isReverse {
 		source.SeekToLast()
 	} else {
@@ -45,11 +54,11 @@ func newRocksDBIterator(db *grocksdb.DB, cf *grocksdb.ColumnFamilyHandle, versio
 	}
 	it := &rocksDBIterator{
 		source:          source,
-		prefix:          prefix,
+		prefixLen:       prefixLen,
 		start:           start,
 		end:             end,
 		isReverse:       isReverse,
-		skipVersionZero: skipVersionZero,
+		skipVersionZero: s.skipVersionZero,
 		readOpts:        readOpts,
 	}
 	it.settle()
@@ -76,6 +85,9 @@ func (itr *rocksDBIterator) Timestamp() []byte {
 // Key implements Iterator. The result is shared by calls at the same position and must not be modified.
 func (itr *rocksDBIterator) Key() []byte {
 	itr.assertIsValid()
+	if itr.key == nil {
+		itr.key = copyBytes(itr.source.KeySlice().Data()[itr.prefixLen:])
+	}
 	return itr.key
 }
 
@@ -105,18 +117,16 @@ func (itr *rocksDBIterator) step() {
 
 // settle loads the entry under source, skipping version-zero entries when enabled; once source is invalid the iterator stays invalid.
 func (itr *rocksDBIterator) settle() {
-	itr.value = nil
+	itr.key, itr.value = nil, nil
 	for itr.source.Valid() {
 		if itr.skipVersionZero && binary.LittleEndian.Uint64(itr.source.TimestampSlice().Data()) == 0 {
 			itr.step()
 			continue
 		}
 		itr.valid = true
-		itr.key = copyBytes(itr.source.KeySlice().Data()[len(itr.prefix):])
 		return
 	}
 	itr.valid = false
-	itr.key = nil
 }
 
 // Error implements Iterator.

@@ -91,10 +91,12 @@ func (s *ReadSuite) TestIterator() {
 
 			it, err := s.store.IteratorAtVersion(testStoreKey, tc.start, tc.end, tc.version)
 			s.Require().NoError(err)
+			s.requireDomain(it, tc.start, tc.end)
 			s.Require().Equal(tc.expected, versiondb.ConsumeIterator(s.T(), it))
 
 			it, err = s.store.ReverseIteratorAtVersion(testStoreKey, tc.start, tc.end, tc.version)
 			s.Require().NoError(err)
+			s.requireDomain(it, tc.start, tc.end)
 			var reversed []versiondb.KVPair
 			for i := len(tc.expected) - 1; i >= 0; i-- {
 				reversed = append(reversed, tc.expected[i])
@@ -102,6 +104,12 @@ func (s *ReadSuite) TestIterator() {
 			s.Require().Equal(reversed, versiondb.ConsumeIterator(s.T(), it))
 		})
 	}
+}
+
+func (s *ReadSuite) requireDomain(it versiondb.Iterator, start, end []byte) {
+	domainStart, domainEnd := it.Domain()
+	s.Require().Equal(start, domainStart)
+	s.Require().Equal(end, domainEnd)
 }
 
 func (s *ReadSuite) TestIteratorResultsOutliveMoves() {
@@ -187,7 +195,7 @@ func (s *ReadSuite) TestStoreKeyEncoding() {
 	}
 	for _, tc := range testCases {
 		s.Run(tc.expected, func() {
-			s.Require().Equal([]byte(fmt.Sprintf(StorePrefixTpl, tc.storeKey)), storePrefix(tc.storeKey))
+			s.Require().Equal([]byte(fmt.Sprintf(StorePrefixTpl, tc.storeKey)), prependStoreKey(tc.storeKey, nil))
 			s.Require().Equal([]byte(tc.expected), prependStoreKey(tc.storeKey, tc.key))
 			s.Require().Equal([]byte("x"+tc.expected), appendStoreKey([]byte("x"), tc.storeKey, tc.key))
 		})

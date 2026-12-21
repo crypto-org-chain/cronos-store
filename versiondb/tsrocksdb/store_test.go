@@ -2,6 +2,7 @@ package tsrocksdb
 
 import (
 	"encoding/binary"
+	"slices"
 	"testing"
 
 	"github.com/crypto-org-chain/cronos-store/versiondb"
@@ -21,14 +22,25 @@ func TestTSVersionDB(t *testing.T) {
 	})
 }
 
-func TestImportDoesNotSetLatestVersion(t *testing.T) {
+func TestImport(t *testing.T) {
 	store, err := NewStore(t.TempDir())
 	require.NoError(t, err)
 
-	ch := make(chan versiondb.ImportEntry, 2)
-	ch <- versiondb.ImportEntry{StoreKey: testStoreKey, Key: []byte("k"), Value: []byte("v")}
+	// a short key before a longer one catches a key buffer that is not reset between entries
+	expected := []versiondb.KVPair{
+		{Key: []byte("k"), Value: []byte("v")},
+		{Key: []byte("k-longer"), Value: []byte("v2")},
+	}
+	ch := make(chan versiondb.ImportEntry, len(expected))
+	for _, p := range expected {
+		ch <- versiondb.ImportEntry{StoreKey: testStoreKey, Key: p.Key, Value: p.Value}
+	}
 	close(ch)
 	require.NoError(t, store.Import(5, ch))
+
+	it, err := store.IteratorAtVersion(testStoreKey, nil, nil, versionPtr(5))
+	require.NoError(t, err)
+	require.Equal(t, expected, versiondb.ConsumeIterator(t, it))
 
 	v, err := store.GetLatestVersion()
 	require.NoError(t, err)
@@ -172,44 +184,6 @@ func TestUserTimestampPruning(t *testing.T) {
 	bz.Free()
 }
 
-// TestIteratorReadOptsLifetime verifies that all keys remain visible across multiple Next() calls.
-// Regression test for use-after-free: defer readOpts.Destroy() in iteratorAtVersion freed the
-// ReadOptions before the iterator was used, zeroing DBIter::timestamp_ub_ and causing IsVisible
-// to reject every key after the first Next().
-func TestIteratorReadOptsLifetime(t *testing.T) {
-	storeKey := testStoreKey
-	store, err := NewStore(t.TempDir())
-	require.NoError(t, err)
-
-	version := int64(1)
-	err = store.PutAtVersion(version, []*types.StoreKVPair{
-		{StoreKey: storeKey, Key: []byte("a"), Value: []byte{1}},
-		{StoreKey: storeKey, Key: []byte("b"), Value: []byte{2}},
-		{StoreKey: storeKey, Key: []byte("c"), Value: []byte{3}},
-		{StoreKey: storeKey, Key: []byte("d"), Value: []byte{4}},
-	})
-	require.NoError(t, err)
-
-	expected := []versiondb.KVPair{
-		{Key: []byte("a"), Value: []byte{1}},
-		{Key: []byte("b"), Value: []byte{2}},
-		{Key: []byte("c"), Value: []byte{3}},
-		{Key: []byte("d"), Value: []byte{4}},
-	}
-
-	it, err := store.IteratorAtVersion(storeKey, nil, nil, &version)
-	require.NoError(t, err)
-	require.Equal(t, expected, versiondb.ConsumeIterator(t, it))
-
-	rit, err := store.ReverseIteratorAtVersion(storeKey, nil, nil, &version)
-	require.NoError(t, err)
-	reversed := make([]versiondb.KVPair, len(expected))
-	for i, p := range expected {
-		reversed[len(expected)-1-i] = p
-	}
-	require.Equal(t, reversed, versiondb.ConsumeIterator(t, rit))
-}
-
 func TestSkipVersionZero(t *testing.T) {
 	storeKey := testStoreKey
 
@@ -218,11 +192,11 @@ func TestSkipVersionZero(t *testing.T) {
 
 	key1 := []byte("hello1")
 	key2 := []byte("hello2")
-	key2Wrong := cloneAppend(key2, wrongTz[:])
+	key2Wrong := slices.Concat(key2, wrongTz[:])
 	key3 := []byte("hello3")
 	// a second wrong key catches a key buffer that is not reset between pairs
 	key4 := []byte("hello4-longer")
-	key4Wrong := cloneAppend(key4, wrongTz[:])
+	key4Wrong := slices.Concat(key4, wrongTz[:])
 
 	store, err := NewStore(t.TempDir())
 	require.NoError(t, err)
