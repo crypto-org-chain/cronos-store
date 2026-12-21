@@ -634,8 +634,6 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 	pruned := func(t *testing.T) *Store {
 		t.Helper()
 		rs, _ := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
-		rs.Commit()
-		rs.Commit()
 		commitUntilPruned(t, rs, 2)
 		return rs
 	}
@@ -680,9 +678,8 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 }
 
 func TestCommitEvictsPrunedCachedDB(t *testing.T) {
-	rs, key := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
+	rs, _ := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
 	for i := 0; i < 3; i++ {
-		rs.GetKVStore(key).Set([]byte("k"), []byte{byte(i)})
 		rs.Commit()
 	}
 	pruned := rs.EarliestVersion()
@@ -691,11 +688,8 @@ func TestCommitEvictsPrunedCachedDB(t *testing.T) {
 	require.Contains(t, cachedRefs(rs.historicalDBCache), pruned)
 
 	commitUntilPruned(t, rs, pruned)
-	require.Eventually(t, func() bool {
-		rs.Commit()
-		_, cached := cachedRefs(rs.historicalDBCache)[pruned]
-		return !cached
-	}, 10*time.Second, time.Millisecond, "a pruned height's DB keeps its deleted snapshot mapped")
+	rs.Commit()
+	require.NotContains(t, cachedRefs(rs.historicalDBCache), pruned, "a pruned height's DB keeps its deleted snapshot mapped")
 }
 
 func TestQueryUnknownStore(t *testing.T) {
@@ -868,7 +862,7 @@ func TestQuerySnapshotFollowsZeroCopy(t *testing.T) {
 			rs.Commit()
 
 			snap := rs.acquireQuerySnapshot()
-			defer snap.releaseLogged(rs.logger)
+			t.Cleanup(func() { require.NoError(t, snap.release()) })
 			tree := snap.db.TreeByName(testStoreName)
 			k := []byte("k")
 			var got []byte
@@ -1209,8 +1203,19 @@ func TestReadPathsReleasePinnedDBs(t *testing.T) {
 	require.Len(t, rs.historicalDBCache.entries, cached)
 }
 
-func TestPinnedDBReleasePastZeroPanics(t *testing.T) {
-	require.Panics(t, func() { _ = (&pinnedDB{}).release() })
+func TestPinnedDBRefMisusePanics(t *testing.T) {
+	testCases := []struct {
+		name string
+		use  func(p *pinnedDB)
+	}{
+		{"release past zero", func(p *pinnedDB) { _ = p.release() }},
+		{"retain at zero", func(p *pinnedDB) { p.retain(1) }},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Panics(t, func() { tc.use(&pinnedDB{}) })
+		})
+	}
 }
 
 func TestAcquireQuerySnapshotSkipsReleasedSnapshot(t *testing.T) {

@@ -45,22 +45,22 @@ func TestHistoricalDBCacheReuse(t *testing.T) {
 
 	// Borrow the entry multiple times.
 	const borrowTimes = 5
-	entries := make([]*pinnedDB, borrowTimes)
+	dbs := make([]*pinnedDB, borrowTimes)
 	for i := 0; i < borrowTimes; i++ {
 		entry, err := cache.borrow(targetVersion, pinLoad(loadFn))
 		require.NoError(t, err)
-		entries[i] = entry
+		dbs[i] = entry
 	}
 
 	for i := 1; i < borrowTimes; i++ {
-		require.Same(t, entries[0], entries[i], "all borrows should return same entry")
+		require.Same(t, dbs[0], dbs[i], "all borrows should return same DB")
 	}
 
 	// Load should have been called only once (subsequent borrows hit the cache).
 	require.Equal(t, int32(1), atomic.LoadInt32(&loadCount), "memiavl.Load should be called only once")
 
 	// Release all borrows.
-	for _, e := range entries {
+	for _, e := range dbs {
 		require.NoError(t, e.release())
 	}
 
@@ -168,13 +168,7 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 
 	const staleBorrowers = 3
 	unblockStale := make(chan struct{})
-	stale := make([]<-chan borrowResult, staleBorrowers)
-	for i := range stale {
-		stale[i] = borrowAsync(cache, targetVersion, gatedLoad(unblockStale, loadOK))
-	}
-	require.Eventually(t, func() bool { return loadingCall(cache, targetVersion) != nil }, 10*time.Second, time.Millisecond)
-	staleCall := loadingCall(cache, targetVersion)
-	waitForWaiters(t, cache, staleCall, staleBorrowers-1)
+	stale, staleCall := borrowJoined(t, cache, targetVersion, staleBorrowers, gatedLoad(unblockStale, loadOK))
 
 	// a reload lands while the stale load is in flight.
 	require.NoError(t, cache.invalidate())
@@ -197,9 +191,9 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 	freshWaiter := borrowAsync(cache, targetVersion, gatedLoad(unblockFresh, loadOK))
 	waitForWaiters(t, cache, freshCall, 1)
 	close(unblockFresh)
-	freshEntry := (<-fresh).mustDB(t)
-	require.Same(t, freshEntry, (<-freshWaiter).mustDB(t))
-	require.NotSame(t, freshEntry, racing)
+	freshDB := (<-fresh).mustDB(t)
+	require.Same(t, freshDB, (<-freshWaiter).mustDB(t))
+	require.NotSame(t, freshDB, racing)
 	require.Equal(t, map[int64]int{targetVersion: 2}, cachedRefs(cache), "only the fresh load is cached")
 
 	for range staleBorrowers - 1 {
@@ -208,8 +202,8 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 	}
 	require.NoError(t, racing.release())
 	require.Empty(t, racing.db.Trees(), "the uncached DB must be closed on its last release")
-	require.NoError(t, freshEntry.release())
-	require.NoError(t, freshEntry.release())
+	require.NoError(t, freshDB.release())
+	require.NoError(t, freshDB.release())
 	require.Empty(t, cache.loadSem)
 }
 
@@ -258,12 +252,12 @@ func gatedLoad(unblock <-chan struct{}, load func() (*memiavl.DB, error)) func()
 type borrowResult struct {
 	db       *pinnedDB
 	err      error
-	panicked bool
+	panicVal any
 }
 
 func (r borrowResult) mustDB(t *testing.T) *pinnedDB {
 	t.Helper()
-	require.False(t, r.panicked)
+	require.Nil(t, r.panicVal)
 	require.NoError(t, r.err)
 	return r.db
 }
@@ -274,12 +268,25 @@ func borrowAsync(c *historicalDBCache, version int64, load func() (*memiavl.DB, 
 	go func() {
 		var r borrowResult
 		defer func() {
-			r.panicked = recover() != nil
+			r.panicVal = recover()
 			ch <- r
 		}()
 		r.db, r.err = c.borrow(version, pinLoad(load))
 	}()
 	return ch
+}
+
+// borrowJoined starts n borrowers and returns once one is loading and the rest wait on its load.
+func borrowJoined(t *testing.T, c *historicalDBCache, version int64, n int, load func() (*memiavl.DB, error)) ([]<-chan borrowResult, *historicalDBLoad) {
+	t.Helper()
+	pending := make([]<-chan borrowResult, n)
+	for i := range pending {
+		pending[i] = borrowAsync(c, version, load)
+	}
+	require.Eventually(t, func() bool { return loadingCall(c, version) != nil }, 10*time.Second, time.Millisecond)
+	call := loadingCall(c, version)
+	waitForWaiters(t, c, call, n-1)
+	return pending, call
 }
 
 // Concurrent misses for one version must share a single load and see its
@@ -315,19 +322,14 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 				loads.Add(1)
 				return tc.load()
 			})
-			pending := make([]<-chan borrowResult, borrowers)
-			for i := range pending {
-				pending[i] = borrowAsync(cache, version, load)
-			}
-			require.Eventually(t, func() bool { return loadingCall(cache, version) != nil }, 10*time.Second, time.Millisecond)
-			waitForWaiters(t, cache, loadingCall(cache, version), borrowers-1)
+			pending, _ := borrowJoined(t, cache, version, borrowers, load)
 			close(unblock)
 
 			var panics int
 			var shared *pinnedDB
 			for _, ch := range pending {
 				r := <-ch
-				if r.panicked {
+				if r.panicVal != nil {
 					panics++
 					continue
 				}
@@ -366,19 +368,14 @@ func TestHistoricalDBCacheCloseMidLoad(t *testing.T) {
 		return db, err
 	})
 	const borrowers = 3
-	pending := make([]<-chan borrowResult, borrowers)
-	for i := range pending {
-		pending[i] = borrowAsync(cache, version, load)
-	}
-	require.Eventually(t, func() bool { return loadingCall(cache, version) != nil }, 10*time.Second, time.Millisecond)
-	waitForWaiters(t, cache, loadingCall(cache, version), borrowers-1)
+	pending, _ := borrowJoined(t, cache, version, borrowers, load)
 
 	require.NoError(t, cache.close())
 	close(unblock)
 
 	for _, ch := range pending {
 		r := <-ch
-		require.False(t, r.panicked)
+		require.Nil(t, r.panicVal)
 		require.ErrorIs(t, r.err, errHistoricalDBCacheClosed)
 	}
 	require.Empty(t, loaded.Trees(), "a DB no borrower got must be closed")
@@ -416,7 +413,7 @@ func TestHistoricalDBCacheEvictBelow(t *testing.T) {
 				require.NoError(t, pruned.release())
 			}
 
-			require.NoError(t, cache.evictBelow(versions[1]))
+			cache.evictBelow(versions[1])
 
 			require.Equal(t, []int64{versions[2], versions[1]}, cachedVersions(cache), "retained entries keep their LRU order")
 			if tc.borrowed {

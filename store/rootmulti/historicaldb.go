@@ -115,10 +115,10 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 			call.err = errHistoricalDBCacheClosed
 		case !current:
 			// invalidated mid-load: this DB may map unlinked files, so only its borrowers get it.
-			db.retain(int64(call.waiters))
+			db.retain(call.waiters)
 			call.db = db
 		default:
-			db.retain(int64(1 + call.waiters))
+			db.retain(1 + call.waiters)
 			c.insert(version, db)
 			call.db = db
 		}
@@ -147,8 +147,7 @@ func (c *historicalDBCache) insert(version int64, db *pinnedDB) {
 	c.entries = append([]historicalDBEntry{{version: version, db: db}}, c.entries...)
 }
 
-// close drains the cache; entries still borrowed are closed by release() once
-// their last borrower is done.
+// close drains the cache and rejects later borrows.
 func (c *historicalDBCache) close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -166,10 +165,12 @@ func (c *historicalDBCache) invalidate() error {
 }
 
 // evictBelow drops heights below earliest, which reads reject, so they stop pinning deleted snapshot files.
-func (c *historicalDBCache) evictBelow(earliest int64) error {
+func (c *historicalDBCache) evictBelow(earliest int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.evictLocked(func(e historicalDBEntry) bool { return e.version < earliest })
+	if err := c.evictLocked(func(e historicalDBEntry) bool { return e.version < earliest }); err != nil {
+		c.logger.Error("failed to close pruned historical DB", "err", err)
+	}
 }
 
 func evictAll(historicalDBEntry) bool { return true }
