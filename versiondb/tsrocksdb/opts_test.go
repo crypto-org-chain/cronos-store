@@ -135,15 +135,17 @@ func (s *OptsSuite) TestStoreFreesVersionDBOptsOnClose() {
 
 			s.Require().NoError(store.Close())
 			if tc.ownsOpts {
-				s.Require().True(optsDestroyed(store.cfOpts), "versiondb options not freed on Close")
+				s.Require().True(s.optsDestroyed(store.cfOpts), "versiondb options not freed on Close")
 			}
 		})
 	}
 }
 
 // optsDestroyed reads grocksdb's unexported C handle, which Destroy sets to nil.
-func optsDestroyed(opts *grocksdb.Options) bool {
-	return reflect.ValueOf(opts).Elem().FieldByName("c").IsNil()
+func (s *OptsSuite) optsDestroyed(opts *grocksdb.Options) bool {
+	c := reflect.ValueOf(opts).Elem().FieldByName("c")
+	s.Require().True(c.IsValid(), "grocksdb Options has no c field, update optsDestroyed")
+	return c.IsNil()
 }
 
 func (s *OptsSuite) flush(dir string, key, value []byte) {
