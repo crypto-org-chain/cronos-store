@@ -34,7 +34,7 @@ var (
 	defaultSyncWriteOpts = grocksdb.NewDefaultWriteOptions()
 	defaultReadOpts      = grocksdb.NewDefaultReadOptions()
 
-	// latestReadOpts is shared by concurrent reads and must never be mutated.
+	// latestReadOpts is shared by concurrent reads and must never be mutated; per-call options measurably slow latest Gets, unlike versioned ones.
 	latestReadOpts = newTSReadOptions(nil)
 )
 
