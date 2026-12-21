@@ -53,7 +53,7 @@ func (s *VersionRangeFlagsSuite) TestNegativeVersionRangeRejected() {
 
 				cmd := command.newCmd()
 				cmd.SetArgs(append(command.args(outDir), tc.args...))
-				s.Require().ErrorContains(cmd.Execute(), "invalid version range")
+				s.Require().ErrorContains(cmd.Execute(), errMsgInvalidVersionRange)
 				if command.createsOutDir {
 					s.Require().NoDirExists(outDir)
 				}

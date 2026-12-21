@@ -13,7 +13,10 @@ import (
 	"github.com/cosmos/cosmos-sdk/store/v2/types"
 )
 
-const testOtherStoreKey = "staking"
+const (
+	testOtherStoreKey         = "staking"
+	errMsgInvalidVersionRange = "invalid version range"
+)
 
 type DumpVersionDBChangeSetCmdSuite struct {
 	suite.Suite
@@ -77,13 +80,13 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			name:      "empty range",
 			malleate:  populate,
 			args:      []string{"--" + flagStartVersion, "3", "--" + flagEndVersion, "3"},
-			expErrMsg: "invalid version range",
+			expErrMsg: errMsgInvalidVersionRange,
 		},
 		{
 			name:      "negative start version",
 			malleate:  populate,
 			args:      []string{"--" + flagStartVersion, "-1"},
-			expErrMsg: "invalid version range",
+			expErrMsg: errMsgInvalidVersionRange,
 		},
 		{
 			name:      "missing db is not created",
@@ -94,7 +97,7 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			name:      "start beyond the latest version",
 			malleate:  populate,
 			args:      []string{"--" + flagStartVersion, "5"},
-			expErrMsg: "invalid version range",
+			expErrMsg: errMsgInvalidVersionRange,
 		},
 	}
 
