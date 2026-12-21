@@ -162,6 +162,7 @@ func BenchmarkIterateDeletedTail(b *testing.B) {
 		}
 		n := 0
 		for ; it.Valid(); it.Next() {
+			_ = it.Key()
 			n++
 		}
 		if err := it.Close(); err != nil || n != live {

@@ -172,14 +172,6 @@ func (s Store) ReverseIteratorAtVersion(storeKey string, start, end []byte, vers
 	return s.iteratorAtVersion(storeKey, start, end, version, true)
 }
 
-func (s Store) iteratorAtVersion(storeKey string, start, end []byte, version *int64, reverse bool) (versiondb.Iterator, error) {
-	if (start != nil && len(start) == 0) || (end != nil && len(end) == 0) {
-		return nil, errKeyEmpty
-	}
-
-	return s.newIterator(storeKey, start, end, version, reverse), nil
-}
-
 // FeedChangeSet is used to migrate legacy change sets into versiondb
 func (s Store) FeedChangeSet(version int64, store string, changeSet *iavl.ChangeSet) error {
 	var ts [TimestampSize]byte
@@ -370,9 +362,13 @@ func newTSReadOptions(version *int64) *grocksdb.ReadOptions {
 	return readOpts
 }
 
-// prependStoreKey returns key with its StorePrefixTpl prefix in a new slice.
+// prependStoreKey always allocates; use appendStoreKey to reuse a buffer.
 func prependStoreKey(storeKey string, key []byte) []byte {
-	return appendStoreKey(make([]byte, 0, len(storeKeyHead)+len(storeKey)+len(storeKeySep)+len(key)), storeKey, key)
+	return appendStoreKey(make([]byte, 0, storeKeyPrefixLen(storeKey)+len(key)), storeKey, key)
+}
+
+func storeKeyPrefixLen(storeKey string) int {
+	return len(storeKeyHead) + len(storeKey) + len(storeKeySep)
 }
 
 // appendStoreKey appends key with its StorePrefixTpl prefix to dst; write batches copy keys, so a reused dst is safe there.

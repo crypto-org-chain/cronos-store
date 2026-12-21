@@ -26,7 +26,7 @@ func TestImport(t *testing.T) {
 	store, err := NewStore(t.TempDir())
 	require.NoError(t, err)
 
-	// a short key before a longer one catches a key buffer that is not reset between entries
+	// a second key catches a key buffer that is not reset between entries
 	expected := []versiondb.KVPair{
 		{Key: []byte("k"), Value: []byte("v")},
 		{Key: []byte("k-longer"), Value: []byte("v2")},
@@ -194,7 +194,7 @@ func TestSkipVersionZero(t *testing.T) {
 	key2 := []byte("hello2")
 	key2Wrong := slices.Concat(key2, wrongTz[:])
 	key3 := []byte("hello3")
-	// a second wrong key catches a key buffer that is not reset between pairs
+	// a second key catches a key buffer that is not reset between entries
 	key4 := []byte("hello4-longer")
 	key4Wrong := slices.Concat(key4, wrongTz[:])
 

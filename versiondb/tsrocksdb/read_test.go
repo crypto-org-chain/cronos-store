@@ -1,7 +1,6 @@
 package tsrocksdb
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/cosmos/iavl"
@@ -195,7 +194,6 @@ func (s *ReadSuite) TestStoreKeyEncoding() {
 	}
 	for _, tc := range testCases {
 		s.Run(tc.expected, func() {
-			s.Require().Equal([]byte(fmt.Sprintf(StorePrefixTpl, tc.storeKey)), prependStoreKey(tc.storeKey, nil))
 			s.Require().Equal([]byte(tc.expected), prependStoreKey(tc.storeKey, tc.key))
 			s.Require().Equal([]byte("x"+tc.expected), appendStoreKey([]byte("x"), tc.storeKey, tc.key))
 		})

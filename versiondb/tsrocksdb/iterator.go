@@ -8,8 +8,7 @@ import (
 )
 
 type rocksDBIterator struct {
-	source *grocksdb.Iterator
-	// prefixLen is the store key prefix length stripped from source keys.
+	source    *grocksdb.Iterator
 	prefixLen int
 	// start, end are the caller's unprefixed bounds; rocksdb enforces the prefixed ones set on readOpts.
 	start, end []byte
@@ -32,10 +31,14 @@ type rocksDBIterator struct {
 
 var _ versiondb.Iterator = (*rocksDBIterator)(nil)
 
-// newIterator bounds its own ReadOptions to the store's [start, end), so rocksdb skips other stores and deleted tails.
-func (s Store) newIterator(storeKey string, start, end []byte, version *int64, isReverse bool) *rocksDBIterator {
+// iteratorAtVersion bounds its own ReadOptions to the store's [start, end), so rocksdb skips other stores and deleted tails.
+func (s Store) iteratorAtVersion(storeKey string, start, end []byte, version *int64, isReverse bool) (versiondb.Iterator, error) {
+	if (start != nil && len(start) == 0) || (end != nil && len(end) == 0) {
+		return nil, errKeyEmpty
+	}
+
 	lower := prependStoreKey(storeKey, start)
-	prefixLen := len(lower) - len(start)
+	prefixLen := storeKeyPrefixLen(storeKey)
 	var upper []byte
 	if end == nil {
 		upper = cpIncr(lower[:prefixLen])
@@ -62,7 +65,7 @@ func (s Store) newIterator(storeKey string, start, end []byte, version *int64, i
 		readOpts:        readOpts,
 	}
 	it.settle()
-	return it
+	return it, nil
 }
 
 // Domain implements Iterator. Returns the unprefixed bounds to match Key()'s
