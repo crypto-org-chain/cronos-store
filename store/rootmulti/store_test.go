@@ -775,6 +775,16 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 	require.Empty(t, cache.loadSem)
 }
 
+func cachedVersions(c *historicalDBCache) []int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	versions := make([]int64, 0, len(c.entries))
+	for _, e := range c.entries {
+		versions = append(versions, e.version)
+	}
+	return versions
+}
+
 func cachedRefs(c *historicalDBCache) map[int64]int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1009,6 +1019,49 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestHistoricalDBCacheEvictBelow(t *testing.T) {
+	store, versions := newTestStore(t, 3)
+	t.Cleanup(func() { store.Close() })
+
+	testCases := []struct {
+		name     string
+		borrowed bool
+	}{
+		{"unborrowed entry closes on eviction", false},
+		{"borrowed entry closes on its last release", true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newHistoricalDBCache(len(versions))
+			t.Cleanup(func() { require.NoError(t, cache.close()) })
+			entries := make([]*pinnedDB, len(versions))
+			for i, v := range versions {
+				e, err := cache.borrow(v, pinLoad(func() (*memiavl.DB, error) {
+					return loadAtVersion(store.dir, store.opts, store.chainId, v)
+				}))
+				require.NoError(t, err)
+				entries[i] = e
+			}
+			for _, e := range entries[1:] {
+				require.NoError(t, e.release())
+			}
+			pruned := entries[0]
+			if !tc.borrowed {
+				require.NoError(t, pruned.release())
+			}
+
+			require.NoError(t, cache.evictBelow(versions[1]))
+
+			require.Equal(t, []int64{versions[2], versions[1]}, cachedVersions(cache), "retained entries keep their LRU order")
+			if tc.borrowed {
+				require.NotEmpty(t, pruned.db.Trees(), "a borrowed entry must stay open")
+				require.NoError(t, pruned.release())
+			}
+			require.Empty(t, pruned.db.Trees(), "the pruned entry must be closed")
+		})
 	}
 }
 
