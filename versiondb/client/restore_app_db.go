@@ -115,7 +115,7 @@ func RestoreAppDBCmd(opts Options) *cobra.Command {
 					sstWriter := tsrocksdb.NewSSTFileWriter(opts.AppRocksDBOptions(true))
 					defer sstWriter.Destroy()
 
-					return oneStore(sstWriter.SSTFileWriter, store, snapshot, iavlDir, sstFileSizeTarget, sorterChunkSize)
+					return oneStore(sstWriter, store, snapshot, iavlDir, sstFileSizeTarget, sorterChunkSize)
 				})
 			}
 
@@ -174,7 +174,7 @@ func RestoreAppDBCmd(opts Options) *cobra.Command {
 }
 
 // oneStore process a single store, can run in parallel with other stores,
-func oneStore(sstWriter *grocksdb.SSTFileWriter, store string, snapshot *memiavl.Snapshot, sstDir string, sstFileSizeTarget, sorterChunkSize uint64) error {
+func oneStore(sstWriter *tsrocksdb.SSTFileWriter, store string, snapshot *memiavl.Snapshot, sstDir string, sstFileSizeTarget, sorterChunkSize uint64) error {
 	prefix := []byte(fmt.Sprintf(storeKeyPrefix, store))
 
 	inputChan, outputChan := extsort.Spawn(sstDir, extsort.Options{

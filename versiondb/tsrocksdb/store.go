@@ -51,6 +51,7 @@ func NewStore(dir string) (Store, error) {
 	return openStore(dir, newDefaultDBOpts(), grocksdb.OpenDbColumnFamilies)
 }
 
+// NewReadOnlyStore opens versiondb in read-only mode; Close frees the options it opened with.
 func NewReadOnlyStore(dir string, errorIfWalFileExists bool) (Store, error) {
 	return openStore(dir, grocksdb.NewDefaultOptions(), func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
 		return grocksdb.OpenDbForReadOnlyColumnFamilies(opts, dir, cfNames, cfOpts, errorIfWalFileExists)

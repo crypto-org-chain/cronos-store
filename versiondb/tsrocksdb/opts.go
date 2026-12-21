@@ -64,7 +64,7 @@ func NewVersionDBOpts(sstFileWriter bool) *grocksdb.Options {
 // OpenVersionDB opens versiondb, the default column family is used for metadata,
 // actually key-value pairs are stored on another column family named with "versiondb",
 // which has user-defined timestamp enabled.
-// The options the db is opened with stay allocated for the life of the process; NewStore frees them on Close.
+// The options the db is opened with stay allocated for the life of the process; use NewStore to free them on Close.
 func OpenVersionDB(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
 	s, err := openStore(dir, newDefaultDBOpts(), grocksdb.OpenDbColumnFamilies)
 	return s.db, s.cfHandle, err
@@ -110,7 +110,7 @@ func compactionDBOpts(rateBytesPerSec int64) *grocksdb.Options {
 }
 
 // OpenVersionDBForReadOnly open versiondb in readonly mode.
-// The options the db is opened with stay allocated for the life of the process; NewReadOnlyStore frees them on Close.
+// The options the db is opened with stay allocated for the life of the process; use NewReadOnlyStore to free them on Close.
 func OpenVersionDBForReadOnly(dir string, errorIfWalFileExists bool) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
 	s, err := NewReadOnlyStore(dir, errorIfWalFileExists)
 	return s.db, s.cfHandle, err
@@ -142,6 +142,7 @@ func NewSSTFileWriter(opts *grocksdb.Options) *SSTFileWriter {
 	return &SSTFileWriter{grocksdb.NewSSTFileWriter(envOpts, opts), envOpts, opts}
 }
 
+// Destroy frees the writer, then its options.
 func (w *SSTFileWriter) Destroy() {
 	w.SSTFileWriter.Destroy()
 	w.opts.Destroy()
