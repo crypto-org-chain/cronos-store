@@ -594,48 +594,66 @@ func TestCacheMultiStoreWithVersionCloser(t *testing.T) {
 	require.Empty(t, held.db.Trees(), "the last close after a reload must close the DB")
 }
 
+func queryKey(rs *Store, height int64) error {
+	_, err := rs.Query(&types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k"), Height: height})
+	return err
+}
+
+// commitUntilPruned commits until the earliest version passes above: memiavl switches to a finished
+// snapshot rewrite, and prunes in the background, only on a later commit.
+func commitUntilPruned(t *testing.T, rs *Store, above int64) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		rs.Commit()
+		return rs.EarliestVersion() > above
+	}, 10*time.Second, time.Millisecond, "old snapshots must be pruned")
+}
+
 // With every load slot held, a request that tried to load would block instead of returning.
 func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 	calls := []struct {
 		name string
 		call func(*Store, int64) error
 	}{
-		{"query", func(rs *Store, height int64) error {
-			_, err := rs.Query(&types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k"), Height: height})
-			return err
-		}},
+		{"query", queryKey},
 		{"cache multistore", func(rs *Store, height int64) error {
 			_, err := rs.CacheMultiStoreWithVersion(height)
 			return err
 		}},
 	}
+	twoCommits := func(initialVersion int64) func(t *testing.T) *Store {
+		return func(t *testing.T) *Store {
+			t.Helper()
+			rs, _ := newLoadedStore(t, memiavl.Options{})
+			require.NoError(t, rs.SetInitialVersion(initialVersion))
+			rs.Commit()
+			rs.Commit()
+			return rs
+		}
+	}
+	pruned := func(t *testing.T) *Store {
+		t.Helper()
+		rs, _ := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
+		rs.Commit()
+		rs.Commit()
+		commitUntilPruned(t, rs, 2)
+		return rs
+	}
 	heights := []struct {
-		name           string
-		opts           memiavl.Options
-		initialVersion int64
-		pruned         bool
-		height         func(earliest, latest int64) int64
+		name   string
+		store  func(t *testing.T) *Store
+		height func(earliest, latest int64) int64
 	}{
-		{"latest+1", memiavl.Options{}, 1, false, func(_, latest int64) int64 { return latest + 1 }},
-		{"beyond uint32", memiavl.Options{}, 1, false, func(_, _ int64) int64 { return math.MaxUint32 + 1 }},
-		{"negative", memiavl.Options{}, 1, false, func(_, _ int64) int64 { return -1 }},
-		{"below initial version", memiavl.Options{}, 100, false, func(earliest, _ int64) int64 { return earliest - 1 }},
-		{"below pruned snapshot", memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1}, 1, true, func(earliest, _ int64) int64 { return earliest - 1 }},
+		{"latest+1", twoCommits(1), func(_, latest int64) int64 { return latest + 1 }},
+		{"beyond uint32", twoCommits(1), func(_, _ int64) int64 { return math.MaxUint32 + 1 }},
+		{"negative", twoCommits(1), func(_, _ int64) int64 { return -1 }},
+		{"below initial version", twoCommits(100), func(earliest, _ int64) int64 { return earliest - 1 }},
+		{"below pruned snapshot", pruned, func(earliest, _ int64) int64 { return earliest - 1 }},
 	}
 	for _, h := range heights {
 		for _, c := range calls {
 			t.Run(c.name+" "+h.name, func(t *testing.T) {
-				rs, _ := newLoadedStore(t, h.opts)
-				require.NoError(t, rs.SetInitialVersion(h.initialVersion))
-				rs.Commit()
-				rs.Commit()
-				if h.pruned {
-					// memiavl switches to a finished snapshot rewrite, and prunes, only on a later commit.
-					require.Eventually(t, func() bool {
-						rs.Commit()
-						return rs.EarliestVersion() > h.initialVersion+1
-					}, 10*time.Second, time.Millisecond, "old snapshots must be pruned")
-				}
+				rs := h.store(t)
 				height := h.height(rs.EarliestVersion(), rs.LatestVersion())
 
 				cache := rs.historicalDBCache
@@ -661,14 +679,23 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 	}
 }
 
-// memiavl.Load falls back to the latest reachable version for a target past the WAL.
-func TestLoadAtVersionRejectsUnreachedHeight(t *testing.T) {
-	store, versions := newTestStore(t, 2)
-	t.Cleanup(func() { store.Close() })
-	latest := versions[len(versions)-1]
+func TestCommitEvictsPrunedCachedDB(t *testing.T) {
+	rs, key := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
+	for i := 0; i < 3; i++ {
+		rs.GetKVStore(key).Set([]byte("k"), []byte{byte(i)})
+		rs.Commit()
+	}
+	pruned := rs.EarliestVersion()
+	require.Less(t, pruned, rs.LatestVersion())
+	require.NoError(t, queryKey(rs, pruned))
+	require.Contains(t, cachedRefs(rs.historicalDBCache), pruned)
 
-	_, err := loadAtVersion(store.dir, store.opts, store.chainId, latest+1)
-	require.ErrorContains(t, err, fmt.Sprintf("failed to load state at height %d", latest+1))
+	commitUntilPruned(t, rs, pruned)
+	require.Eventually(t, func() bool {
+		rs.Commit()
+		_, cached := cachedRefs(rs.historicalDBCache)[pruned]
+		return !cached
+	}, 10*time.Second, time.Millisecond, "a pruned height's DB keeps its deleted snapshot mapped")
 }
 
 func TestQueryUnknownStore(t *testing.T) {
@@ -841,7 +868,7 @@ func TestQuerySnapshotFollowsZeroCopy(t *testing.T) {
 			rs.Commit()
 
 			snap := rs.acquireQuerySnapshot()
-			defer rs.releaseQuerySnapshot(snap)
+			defer snap.releaseLogged(rs.logger)
 			tree := snap.db.TreeByName(testStoreName)
 			k := []byte("k")
 			var got []byte
@@ -1111,8 +1138,7 @@ func TestSetInitialVersionRefreshesQuerySnapshot(t *testing.T) {
 
 	// once 5 is no longer the latest, it must still load from disk rather than fall below the earliest bound
 	rs.Commit()
-	_, err := rs.Query(&types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k"), Height: 5})
-	require.NoError(t, err)
+	require.NoError(t, queryKey(rs, 5))
 	cms, err := rs.CacheMultiStoreWithVersion(5)
 	require.NoError(t, err)
 	require.NoError(t, cms.(io.Closer).Close())

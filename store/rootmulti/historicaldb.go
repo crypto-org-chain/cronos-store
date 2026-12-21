@@ -6,6 +6,8 @@ import (
 	"sync"
 
 	"github.com/crypto-org-chain/cronos-store/memiavl"
+
+	log "cosmossdk.io/log/v2"
 )
 
 const defaultHistoricalDBCacheSize = 4
@@ -24,6 +26,7 @@ type historicalDBCache struct {
 	loading map[int64]*historicalDBLoad
 	closed  bool
 	loadSem chan struct{} // bounds concurrent slow-path loads to maxSize
+	logger  log.Logger
 }
 
 // historicalDBLoad is an in-flight load that concurrent misses for the same
@@ -40,7 +43,7 @@ var (
 	errHistoricalDBLoadAborted = stderrors.New("historicalDBCache: load did not complete")
 )
 
-func newHistoricalDBCache(maxSize int) *historicalDBCache {
+func newHistoricalDBCache(maxSize int, logger log.Logger) *historicalDBCache {
 	if maxSize <= 0 {
 		maxSize = defaultHistoricalDBCacheSize
 	}
@@ -48,6 +51,7 @@ func newHistoricalDBCache(maxSize int) *historicalDBCache {
 		maxSize: maxSize,
 		loading: make(map[int64]*historicalDBLoad),
 		loadSem: make(chan struct{}, maxSize),
+		logger:  logger,
 	}
 }
 
@@ -56,7 +60,7 @@ func newHistoricalDBCache(maxSize int) *historicalDBCache {
 func (c *historicalDBCache) lookup(version int64) *pinnedDB {
 	for i, e := range c.entries {
 		if e.version == version {
-			e.db.refs.Add(1) // the cache's own reference keeps it above zero
+			e.db.retain(1)
 			copy(c.entries[1:i+1], c.entries[0:i])
 			c.entries[0] = e
 			return e.db
@@ -101,26 +105,26 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 		c.mu.Lock()
 		// Removing the load and inserting the entry under one lock means later
 		// borrowers either joined call (counted in waiters) or will find the entry.
-		current := c.loading[version] == call // only invalidate removes another call's entry
+		current := c.loading[version] == call // false only when invalidate dropped this load; the slot may now hold a fresh one
 		if current {
 			delete(c.loading, version)
 		}
 		switch {
-		case call.err != nil:
+		case call.err != nil: // borrowers get the error; nothing to publish
 		case c.closed:
 			call.err = errHistoricalDBCacheClosed
 		case !current:
 			// invalidated mid-load: this DB may map unlinked files, so only its borrowers get it.
-			db.refs.Add(int64(call.waiters))
+			db.retain(int64(call.waiters))
 			call.db = db
 		default:
-			db.refs.Add(int64(1 + call.waiters))
+			db.retain(int64(1 + call.waiters))
 			c.insert(version, db)
 			call.db = db
 		}
 		c.mu.Unlock()
 		if call.db == nil && db != nil {
-			_ = db.release()
+			db.releaseLogged(c.logger)
 		}
 		close(call.done)
 	}()
@@ -138,11 +142,13 @@ func (c *historicalDBCache) insert(version int64, db *pinnedDB) {
 	if len(c.entries) >= c.maxSize {
 		oldest := c.entries[len(c.entries)-1]
 		c.entries = c.entries[:len(c.entries)-1]
-		_ = oldest.db.release() // borrowers still holding it keep it open
+		oldest.db.releaseLogged(c.logger) // borrowers still holding it keep it open
 	}
 	c.entries = append([]historicalDBEntry{{version: version, db: db}}, c.entries...)
 }
 
+// close drains the cache; entries still borrowed are closed by release() once
+// their last borrower is done.
 func (c *historicalDBCache) close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -159,7 +165,7 @@ func (c *historicalDBCache) invalidate() error {
 	return c.evictLocked(evictAll)
 }
 
-// evictBelow drops pruned heights, which reads reject, so they stop pinning deleted snapshot files; only historical reads call it.
+// evictBelow drops heights below earliest, which reads reject, so they stop pinning deleted snapshot files.
 func (c *historicalDBCache) evictBelow(earliest int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

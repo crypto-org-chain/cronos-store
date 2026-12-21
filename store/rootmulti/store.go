@@ -49,6 +49,11 @@ func (p *pinnedDB) tryAcquire() bool {
 	return false
 }
 
+// retain adds n references; the caller must hold one, so the count can't be at zero.
+func (p *pinnedDB) retain(n int64) {
+	p.refs.Add(n)
+}
+
 func (p *pinnedDB) release() error {
 	switch n := p.refs.Add(-1); {
 	case n < 0:
@@ -57,6 +62,13 @@ func (p *pinnedDB) release() error {
 		return p.db.Close()
 	}
 	return nil
+}
+
+// releaseLogged is release for callers that can't act on a close error.
+func (p *pinnedDB) releaseLogged(logger log.Logger) {
+	if err := p.release(); err != nil {
+		logger.Error("failed to close read-only DB", "err", err)
+	}
 }
 
 // querySnapshot is a copy-on-write view of committed state; latest-height reads
@@ -116,7 +128,7 @@ func NewStore(dir string, logger log.Logger, sdk46Compact, supportExportNonSnaps
 		listeners:    make(map[types.StoreKey]*types.MemoryListener),
 		chainId:      chainId,
 
-		historicalDBCache: newHistoricalDBCache(defaultHistoricalDBCacheSize),
+		historicalDBCache: newHistoricalDBCache(defaultHistoricalDBCacheSize, logger),
 	}
 }
 
@@ -149,13 +161,7 @@ func (rs *Store) sdkCommitInfo(info *memiavl.CommitInfo) *types.CommitInfo {
 // reference on the previous one; readers still holding it keep it mapped.
 func (rs *Store) replaceQuerySnapshot(snap *querySnapshot) {
 	if old := rs.querySnapshot.Swap(snap); old != nil {
-		rs.releaseQuerySnapshot(old)
-	}
-}
-
-func (rs *Store) releaseQuerySnapshot(snap *querySnapshot) {
-	if err := snap.release(); err != nil {
-		rs.logger.Error("failed to close query snapshot", "err", err)
+		old.releaseLogged(rs.logger)
 	}
 }
 
@@ -239,7 +245,12 @@ func (rs *Store) Commit() types.CommitID {
 		}
 	}
 
-	return rs.publishQuerySnapshot().CommitID()
+	info := rs.publishQuerySnapshot()
+	// memiavl prunes snapshots in the background after a commit, so a pruned DB stays cached at most one more block.
+	if err := rs.historicalDBCache.evictBelow(rs.earliestVersion(rs.db)); err != nil {
+		rs.logger.Error("failed to close pruned historical DB", "err", err)
+	}
+	return info.CommitID()
 }
 
 func (rs *Store) Close() error {
@@ -392,11 +403,9 @@ func (rs *Store) openVersion(version int64) (versionView, error) {
 	}
 	mounted, earliest := snap.stores, rs.earliestVersion(snap.db)
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
-	rs.releaseQuerySnapshot(snap)
-	if err := rs.historicalDBCache.evictBelow(earliest); err != nil {
-		rs.logger.Error("failed to close pruned historical DB", "err", err)
-	}
-	// reject before borrowing: a load for these heights reads a full snapshot only to fail.
+	snap.releaseLogged(rs.logger)
+	// reject before borrowing so an unservable height never waits for a load slot; with earliest
+	// unreadable (0), a pruned height falls through to a load that rejects it.
 	if version < earliest || version > latest {
 		return versionView{}, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d is outside the retained range %d..%d", version, earliest, latest)
 	}
@@ -461,11 +470,11 @@ func (rs *Store) EarliestVersion() int64 {
 	if snap == nil {
 		return 0
 	}
-	defer rs.releaseQuerySnapshot(snap)
+	defer snap.releaseLogged(rs.logger)
 	return rs.earliestVersion(snap.db)
 }
 
-// earliestVersion is 0 when it can't be read, so a pruned height falls through to a load that rejects it.
+// earliestVersion is 0 when it can't be read.
 func (rs *Store) earliestVersion(db *memiavl.DB) int64 {
 	// memiavl prunes WAL entries up to the earliest retained snapshot, so the
 	// earliest queryable version is the version of that snapshot.
@@ -857,11 +866,7 @@ func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err := view.release(); err != nil {
-			rs.logger.Error("failed to close the queried DB", "err", err)
-		}
-	}()
+	defer view.releaseLogged(rs.logger)
 
 	path := req.Path
 	storeName, subpath, err := parsePath(path)
@@ -869,9 +874,8 @@ func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 		return nil, err
 	}
 
-	// db may be a historical snapshot whose store set differs from the
-	// currently-mounted keysByName (e.g. stores deleted or renamed by a
-	// later upgrade), so the snapshot's own tree set is authoritative.
+	// a historical view's store set can differ from keysByName (a later upgrade
+	// deleted or renamed stores), so the view's own tree set is authoritative.
 	tree := view.db.TreeByName(storeName)
 	if tree == nil {
 		if _, ok := rs.keysByName[storeName]; !ok {
