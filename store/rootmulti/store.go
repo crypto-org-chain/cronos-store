@@ -1052,7 +1052,7 @@ func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 	}
 	defer func() {
 		if err := view.release(); err != nil {
-			rs.logger.Error("failed to release query view", "err", err)
+			rs.logger.Error("failed to close query snapshot", "err", err)
 		}
 	}()
 
