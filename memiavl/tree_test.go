@@ -314,34 +314,26 @@ func TestGetByIndex(t *testing.T) {
 		require.Equal(t, pair.Key, k)
 		require.Equal(t, pair.Value, v)
 	}
+
+	// -(1<<32)+5 truncates to 5 as uint32, so only the negative check rejects it
+	outOfRange := []int64{-1, -(1 << 32) + 5, 20, math.MaxUint32}
+	requireNoLeafAt(t, tree, outOfRange...)
+	requireNoLeafAt(t, ptree, outOfRange...)
+
+	// an in-memory root over a persisted right subtree: indices past the root's size must not read that subtree's later leaves
+	ptree.ApplyChangeSet(ChangeSet{Pairs: []*KVPair{{Key: changes.Pairs[0].Key, Delete: true}}})
+	requireNoLeafAt(t, ptree, 19, math.MaxUint32, -1, -(1<<32)+5)
+	k, _ := ptree.GetByIndex(18)
+	require.Equal(t, changes.Pairs[19].Key, k)
 }
 
-func TestGetByIndexOutOfRange(t *testing.T) {
-	changes := ChangeSet{}
-	for i := 0; i < 100; i++ {
-		changes.Pairs = append(changes.Pairs, &KVPair{Key: []byte(fmt.Sprintf("k%04d", i)), Value: []byte(strconv.Itoa(i))})
-	}
-	tree := New(0)
-	tree.ApplyChangeSet(changes)
-	_, _, err := tree.SaveVersion(true)
-	require.NoError(t, err)
-
-	ptree := NewFromSnapshot(openTestSnapshot(t, tree), true, 0)
-	defer ptree.Close()
-	// deleting from the left gives an in-memory root whose persisted right child starts past the new left size
-	removals := ChangeSet{}
-	for i := 0; i < 10; i++ {
-		removals.Pairs = append(removals.Pairs, &KVPair{Key: []byte(fmt.Sprintf("k%04d", i)), Delete: true})
-	}
-	ptree.ApplyChangeSet(removals)
-
-	for _, index := range []int64{-1, -90, 90, 91, math.MaxUint32} {
-		k, v := ptree.GetByIndex(index)
+func requireNoLeafAt(t *testing.T, tree *Tree, indices ...int64) {
+	t.Helper()
+	for _, index := range indices {
+		k, v := tree.GetByIndex(index)
 		require.Nil(t, k, "index %d", index)
 		require.Nil(t, v, "index %d", index)
 	}
-	k, _ := ptree.GetByIndex(89)
-	require.Equal(t, []byte("k0099"), k)
 }
 
 func TestNewCacheRespectsSize(t *testing.T) {

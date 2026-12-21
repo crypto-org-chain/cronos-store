@@ -18,7 +18,7 @@ type Iterator struct {
 
 	stack []Node
 
-	// leaves of the persisted subtree last popped, walked by index; it holds no in-memory nodes, so it drains before the stack resumes
+	// leaf range of the last popped persisted subtree; drained before the stack resumes
 	leafSnapshot      *Snapshot
 	leafLow, leafHigh uint32
 }

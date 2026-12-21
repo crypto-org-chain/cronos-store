@@ -190,21 +190,21 @@ func (s *IteratorRangeSuite) TestMatchesReference() {
 	}
 }
 
-func (s *IteratorRangeSuite) TestNextAfterCloseOnClosedSnapshot() {
+func TestNextAfterCloseOnClosedSnapshot(t *testing.T) {
 	tree := New(0)
 	for i := 0; i < 7; i++ {
 		tree.set(iterTestKey(i), []byte("v"))
 	}
 	_, _, err := tree.SaveVersion(true)
-	s.Require().NoError(err)
-	snapshot := openTestSnapshot(s.T(), tree)
+	require.NoError(t, err)
+	snapshot := openTestSnapshot(t, tree)
 
 	iter := NewFromSnapshot(snapshot, true, 0).Iterator(nil, nil, true)
 	iter.Next()
-	s.Require().True(iter.Valid())
-	s.Require().NoError(iter.Close())
-	s.Require().NoError(snapshot.Close())
+	require.True(t, iter.Valid())
+	require.NoError(t, iter.Close())
+	require.NoError(t, snapshot.Close())
 
-	s.Require().NotPanics(iter.Next)
-	s.Require().False(iter.Valid())
+	require.NotPanics(t, iter.Next)
+	require.False(t, iter.Valid())
 }

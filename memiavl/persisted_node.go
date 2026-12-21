@@ -3,7 +3,6 @@ package memiavl
 import (
 	"bytes"
 	"crypto/sha256"
-	"sort"
 )
 
 const (
@@ -207,13 +206,6 @@ func (node PersistedNode) GetByIndex(leafIndex uint32) ([]byte, []byte) {
 		return nil, nil
 	}
 	return node.snapshot.LeafKeyValue(start + leafIndex)
-}
-
-// searchLeaf returns the first leaf index in [low, high) whose key is >= key, or high if none is.
-func (snapshot *Snapshot) searchLeaf(low, high uint32, key []byte) uint32 {
-	return low + uint32(sort.Search(int(high-low), func(i int) bool {
-		return bytes.Compare(snapshot.LeafKey(low+uint32(i)), key) >= 0
-	}))
 }
 
 // getStartLeaf returns the index of the first leaf in the node.
