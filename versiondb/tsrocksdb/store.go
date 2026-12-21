@@ -40,23 +40,21 @@ func init() {
 type Store struct {
 	db       *grocksdb.DB
 	cfHandle *grocksdb.ColumnFamilyHandle
-	// nil unless the store opened db itself; freed after db closes
-	cfOpts *grocksdb.Options
+	// options the db was opened with, freed after it closes; nil when the caller opened the db
+	opts []*grocksdb.Options
 
 	// see: https://github.com/crypto-org-chain/cronos-store/issues/1683
 	skipVersionZero bool
 }
 
 func NewStore(dir string) (Store, error) {
-	db, cfHandle, cfOpts, err := openVersionDB(dir, newDefaultDBOpts())
-	if err != nil {
-		return Store{}, err
-	}
-	return Store{
-		db:       db,
-		cfHandle: cfHandle,
-		cfOpts:   cfOpts,
-	}, nil
+	return openStore(dir, newDefaultDBOpts(), grocksdb.OpenDbColumnFamilies)
+}
+
+func NewReadOnlyStore(dir string, errorIfWalFileExists bool) (Store, error) {
+	return openStore(dir, grocksdb.NewDefaultOptions(), func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
+		return grocksdb.OpenDbForReadOnlyColumnFamilies(opts, dir, cfNames, cfOpts, errorIfWalFileExists)
+	})
 }
 
 func NewStoreWithDB(db *grocksdb.DB, cfHandle *grocksdb.ColumnFamilyHandle) Store {
@@ -247,9 +245,7 @@ func (s Store) Flush() error {
 func (s Store) Close() error {
 	s.cfHandle.Destroy()
 	s.db.Close()
-	if s.cfOpts != nil {
-		s.cfOpts.Destroy()
-	}
+	destroyOpts(s.opts)
 	return nil
 }
 

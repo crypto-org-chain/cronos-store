@@ -13,7 +13,6 @@ import (
 	"github.com/cosmos/iavl"
 	"github.com/crypto-org-chain/cronos-store/versiondb/extsort"
 	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
-	"github.com/linxGnu/grocksdb"
 	"github.com/spf13/cobra"
 )
 
@@ -126,12 +125,7 @@ func convertSingleStore(store, changeSetDir, sstDir string, sstFileSize uint64, 
 		return nil
 	}
 
-	// destroy the writer before opts: it keeps a raw pointer to the comparator opts owns
-	envOpts := grocksdb.NewDefaultEnvOptions()
-	defer envOpts.Destroy()
-	opts := tsrocksdb.NewVersionDBOpts(true)
-	defer opts.Destroy()
-	sstWriter := grocksdb.NewSSTFileWriter(envOpts, opts)
+	sstWriter := tsrocksdb.NewSSTFileWriter(tsrocksdb.NewVersionDBOpts(true))
 	defer sstWriter.Destroy()
 
 	sstSeq := 0

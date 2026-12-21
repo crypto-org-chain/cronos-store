@@ -64,10 +64,10 @@ func NewVersionDBOpts(sstFileWriter bool) *grocksdb.Options {
 // OpenVersionDB opens versiondb, the default column family is used for metadata,
 // actually key-value pairs are stored on another column family named with "versiondb",
 // which has user-defined timestamp enabled.
-// The versiondb column family options stay allocated for the life of the process; NewStore frees them on Close.
+// The options the db is opened with stay allocated for the life of the process; NewStore frees them on Close.
 func OpenVersionDB(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
-	db, cfHandle, _, err := openVersionDB(dir, newDefaultDBOpts())
-	return db, cfHandle, err
+	s, err := openStore(dir, newDefaultDBOpts(), grocksdb.OpenDbColumnFamilies)
+	return s.db, s.cfHandle, err
 }
 
 func newDefaultDBOpts() *grocksdb.Options {
@@ -77,29 +77,25 @@ func newDefaultDBOpts() *grocksdb.Options {
 	return opts
 }
 
-func openVersionDB(dir string, opts *grocksdb.Options) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, *grocksdb.Options, error) {
-	return openWithVersionDBOpts(opts, func(opts *grocksdb.Options, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
-		return grocksdb.OpenDbColumnFamilies(opts, dir, []string{defaultCFName, VersionDBCFName}, cfOpts)
-	})
-}
+type openFunc func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error)
 
-// openWithVersionDBOpts consumes opts and returns the versiondb column family options, which the caller must destroy after db.Close:
-// the open db keeps a raw pointer to the comparator they own.
-func openWithVersionDBOpts(
-	opts *grocksdb.Options,
-	open func(opts *grocksdb.Options, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error),
-) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, *grocksdb.Options, error) {
-	// safe only while opts sets no comparator, prefix extractor, compaction filter, merge operator or env, which the db would still point to
-	defer opts.Destroy()
-	cfOpts := NewVersionDBOpts(false)
-	db, cfHandles, err := open(opts, []*grocksdb.Options{opts, cfOpts})
+// openStore takes ownership of opts; the returned store frees them, and the versiondb column family options, after the db closes.
+func openStore(dir string, opts *grocksdb.Options, open openFunc) (Store, error) {
+	owned := []*grocksdb.Options{opts, NewVersionDBOpts(false)}
+	db, cfHandles, err := open(opts, dir, []string{defaultCFName, VersionDBCFName}, owned)
 	if err != nil {
-		cfOpts.Destroy()
-		return nil, nil, nil, err
+		destroyOpts(owned)
+		return Store{}, err
 	}
 	// the db keeps its own handle for the default column family
 	cfHandles[0].Destroy()
-	return db, cfHandles[1], cfOpts, nil
+	return Store{db: db, cfHandle: cfHandles[1], opts: owned}, nil
+}
+
+func destroyOpts(opts []*grocksdb.Options) {
+	for _, o := range opts {
+		o.Destroy()
+	}
 }
 
 func compactionDBOpts(rateBytesPerSec int64) *grocksdb.Options {
@@ -114,25 +110,40 @@ func compactionDBOpts(rateBytesPerSec int64) *grocksdb.Options {
 }
 
 // OpenVersionDBForReadOnly open versiondb in readonly mode.
-// The versiondb column family options stay allocated for the life of the process; NewStore frees them on Close.
+// The options the db is opened with stay allocated for the life of the process; NewReadOnlyStore frees them on Close.
 func OpenVersionDBForReadOnly(dir string, errorIfWalFileExists bool) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
-	db, cfHandle, _, err := openWithVersionDBOpts(grocksdb.NewDefaultOptions(), func(opts *grocksdb.Options, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
-		return grocksdb.OpenDbForReadOnlyColumnFamilies(
-			opts, dir, []string{defaultCFName, VersionDBCFName}, cfOpts, errorIfWalFileExists,
-		)
-	})
-	return db, cfHandle, err
+	s, err := NewReadOnlyStore(dir, errorIfWalFileExists)
+	return s.db, s.cfHandle, err
 }
 
 // OpenVersionDBAndTrimHistory opens versiondb similar to `OpenVersionDB`,
 // but it also trim the versions newer than target one, can be used for rollback.
-// The versiondb column family options stay allocated for the life of the process; NewStore frees them on Close.
+// The options the db is opened with stay allocated for the life of the process.
 func OpenVersionDBAndTrimHistory(dir string, version int64) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
 	var ts [TimestampSize]byte
 	binary.LittleEndian.PutUint64(ts[:], uint64(version))
 
-	db, cfHandle, _, err := openWithVersionDBOpts(newDefaultDBOpts(), func(opts *grocksdb.Options, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
-		return grocksdb.OpenDbAndTrimHistory(opts, dir, []string{defaultCFName, VersionDBCFName}, cfOpts, ts[:])
+	s, err := openStore(dir, newDefaultDBOpts(), func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
+		return grocksdb.OpenDbAndTrimHistory(opts, dir, cfNames, cfOpts, ts[:])
 	})
-	return db, cfHandle, err
+	return s.db, s.cfHandle, err
+}
+
+// SSTFileWriter frees the options it was created with after the writer, which keeps a raw pointer to their comparator.
+type SSTFileWriter struct {
+	*grocksdb.SSTFileWriter
+	envOpts *grocksdb.EnvOptions
+	opts    *grocksdb.Options
+}
+
+// NewSSTFileWriter takes ownership of opts.
+func NewSSTFileWriter(opts *grocksdb.Options) *SSTFileWriter {
+	envOpts := grocksdb.NewDefaultEnvOptions()
+	return &SSTFileWriter{grocksdb.NewSSTFileWriter(envOpts, opts), envOpts, opts}
+}
+
+func (w *SSTFileWriter) Destroy() {
+	w.SSTFileWriter.Destroy()
+	w.opts.Destroy()
+	w.envOpts.Destroy()
 }

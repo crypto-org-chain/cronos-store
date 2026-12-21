@@ -83,10 +83,10 @@ func (s *CompactSuite) writeHistory(dir string) {
 }
 
 func (s *CompactSuite) liveSSTFiles(dir string) map[string]struct{} {
-	db, cfHandle, err := OpenVersionDBForReadOnly(dir, false)
+	store, err := NewReadOnlyStore(dir, false)
 	s.Require().NoError(err)
-	defer NewStoreWithDB(db, cfHandle).Close()
-	return liveSSTFiles(db)
+	defer store.Close()
+	return liveSSTFiles(store.db)
 }
 
 // rewrittenLater reports whether key i is in the middle range that writeHistory writes again after ingesting.

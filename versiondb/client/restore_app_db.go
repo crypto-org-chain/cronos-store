@@ -16,6 +16,7 @@ import (
 	"github.com/cosmos/iavl/keyformat"
 	"github.com/crypto-org-chain/cronos-store/memiavl"
 	"github.com/crypto-org-chain/cronos-store/versiondb/extsort"
+	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
 	"github.com/linxGnu/grocksdb"
 	"github.com/spf13/cobra"
 
@@ -111,10 +112,10 @@ func RestoreAppDBCmd(opts Options) *cobra.Command {
 				group.Submit(func() error {
 					defer snapshot.Close()
 
-					sstWriter := newIAVLSSTFileWriter(opts.AppRocksDBOptions)
+					sstWriter := tsrocksdb.NewSSTFileWriter(opts.AppRocksDBOptions(true))
 					defer sstWriter.Destroy()
 
-					return oneStore(sstWriter, store, snapshot, iavlDir, sstFileSizeTarget, sorterChunkSize)
+					return oneStore(sstWriter.SSTFileWriter, store, snapshot, iavlDir, sstFileSizeTarget, sorterChunkSize)
 				})
 			}
 
@@ -140,7 +141,10 @@ func RestoreAppDBCmd(opts Options) *cobra.Command {
 			defer ingestOpts.Destroy()
 			ingestOpts.SetMoveFiles(true)
 
-			db, err := grocksdb.OpenDb(opts.AppRocksDBOptions(false), iavlDir)
+			dbOpts := opts.AppRocksDBOptions(false)
+			// deferred first so it runs after db.Close
+			defer dbOpts.Destroy()
+			db, err := grocksdb.OpenDb(dbOpts, iavlDir)
 			if err != nil {
 				return errors.Wrap(err, "open iavl db fail")
 			}
@@ -261,11 +265,6 @@ func writeMetadata(db *grocksdb.DB, cInfo *storetypes.CommitInfo) error {
 	}
 
 	return db.Put(writeOpts, []byte(latestVersionKey), bz)
-}
-
-func newIAVLSSTFileWriter(rocksdbOpts func(bool) *grocksdb.Options) *grocksdb.SSTFileWriter {
-	envOpts := grocksdb.NewDefaultEnvOptions()
-	return grocksdb.NewSSTFileWriter(envOpts, rocksdbOpts(true))
 }
 
 // encodeNode encodes the node in the same way as the existing iavl implementation.

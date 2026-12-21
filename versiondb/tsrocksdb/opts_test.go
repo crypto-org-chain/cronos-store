@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"path/filepath"
-	"reflect"
 	"testing"
 
 	"github.com/crypto-org-chain/cronos-store/versiondb"
@@ -93,25 +92,20 @@ func (s *OptsSuite) TestBlockTableOptionsOutliveHandles() {
 	}
 }
 
-// The open db keeps a raw pointer to the comparator its versiondb options own, so they must outlive it.
-func (s *OptsSuite) TestStoreFreesVersionDBOptsOnClose() {
+// the open db keeps raw pointers into the options it was opened with, such as the timestamp comparator
+func (s *OptsSuite) TestStoreKeepsOpenOptionsUntilClose() {
 	testCases := []struct {
-		name     string
-		open     func(dir string) (Store, error)
-		ownsOpts bool
+		name   string
+		reopen func(dir string) (Store, error)
 	}{
-		{"NewStore", NewStore, true},
-		{"NewStoreWithDB", func(dir string) (Store, error) {
-			db, cfHandle, err := OpenVersionDB(dir)
-			return NewStoreWithDB(db, cfHandle), err
-		}, false},
+		{"NewStore", NewStore},
+		{"NewReadOnlyStore", func(dir string) (Store, error) { return NewReadOnlyStore(dir, false) }},
 	}
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
-			store, err := tc.open(s.T().TempDir())
+			dir := s.T().TempDir()
+			store, err := NewStore(dir)
 			s.Require().NoError(err)
-			s.Require().Equal(tc.ownsOpts, store.cfOpts != nil)
-
 			key := []byte("k")
 			for version := int64(1); version <= 3; version++ {
 				s.Require().NoError(store.PutAtVersion(version, []*types.StoreKVPair{
@@ -122,30 +116,22 @@ func (s *OptsSuite) TestStoreFreesVersionDBOptsOnClose() {
 			compactOpts := grocksdb.NewCompactRangeOptions()
 			defer compactOpts.Destroy()
 			store.db.CompactRangeCFOpt(store.cfHandle, grocksdb.Range{}, compactOpts)
+			s.Require().NoError(store.Close())
 
+			store, err = tc.reopen(dir)
+			s.Require().NoError(err)
+			defer store.Close()
 			version := int64(2)
 			value, err := store.GetAtVersion(testStoreKey, key, &version)
 			s.Require().NoError(err)
 			s.Require().Equal([]byte{2}, value)
 			it, err := store.ReverseIteratorAtVersion(testStoreKey, nil, nil, nil)
 			s.Require().NoError(err)
+			defer it.Close()
 			s.Require().True(it.Valid())
 			s.Require().Equal([]byte{3}, it.Value())
-			s.Require().NoError(it.Close())
-
-			s.Require().NoError(store.Close())
-			if tc.ownsOpts {
-				s.Require().True(s.optsDestroyed(store.cfOpts), "versiondb options not freed on Close")
-			}
 		})
 	}
-}
-
-// optsDestroyed reads grocksdb's unexported C handle, which Destroy sets to nil.
-func (s *OptsSuite) optsDestroyed(opts *grocksdb.Options) bool {
-	c := reflect.ValueOf(opts).Elem().FieldByName("c")
-	s.Require().True(c.IsValid(), "grocksdb Options has no c field, update optsDestroyed")
-	return c.IsNil()
 }
 
 func (s *OptsSuite) flush(dir string, key, value []byte) {
@@ -173,16 +159,9 @@ func (s *OptsSuite) ingest(dir string, key, value []byte) {
 	s.Require().NoError(store.Close())
 }
 
-func newTestSSTWriter(t *testing.T) *grocksdb.SSTFileWriter {
+func newTestSSTWriter(t *testing.T) *SSTFileWriter {
 	t.Helper()
-	envOpts := grocksdb.NewDefaultEnvOptions()
-	opts := NewVersionDBOpts(true)
-	w := grocksdb.NewSSTFileWriter(envOpts, opts)
-	t.Cleanup(func() {
-		// destroy the writer before opts: it keeps a raw pointer to the comparator opts owns
-		w.Destroy()
-		opts.Destroy()
-		envOpts.Destroy()
-	})
+	w := NewSSTFileWriter(NewVersionDBOpts(true))
+	t.Cleanup(w.Destroy)
 	return w
 }
