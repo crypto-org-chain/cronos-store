@@ -376,6 +376,7 @@ func TestHistoricalDBCacheRefcountPanicReleasesLock(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := newHistoricalDBCache(2, log.NewNopLogger())
 			if tc.cached {
+				// borrow never caches a zero-ref DB, so plant one directly.
 				cache.entries = []historicalDBEntry{{version: version, db: &pinnedDB{}}}
 			}
 			unblock := make(chan struct{})
@@ -399,7 +400,7 @@ func TestHistoricalDBCacheRefcountPanicReleasesLock(t *testing.T) {
 			}
 			close(unblock)
 
-			require.NotNil(t, (<-owner).panicVal)
+			require.Contains(t, fmt.Sprint((<-owner).panicVal), "retain with refs=0")
 			for _, ch := range waiters {
 				select {
 				case r := <-ch:

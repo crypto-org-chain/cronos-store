@@ -108,8 +108,9 @@ func (c *historicalDBCache) claim(version int64) (*pinnedDB, *historicalDBLoad, 
 // publishes the result to every waiter even if load panics.
 func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load func() (*pinnedDB, error)) {
 	var db *pinnedDB
-	loadErr := errHistoricalDBLoadAborted // kept if load panics
-	call.err = errHistoricalDBLoadAborted // kept if publish panics, so waiters never see a nil DB and nil error
+	// Both start as aborted: loadErr survives a load panic, call.err a publish panic.
+	loadErr := errHistoricalDBLoadAborted
+	call.err = errHistoricalDBLoadAborted
 	defer func() {
 		defer close(call.done)
 		c.publish(version, call, db, loadErr)
@@ -126,7 +127,7 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 	db, loadErr = load()
 }
 
-// publish sets call's result, and caches db unless the load failed or was invalidated.
+// publish sets call's result, and caches db unless the load failed, the cache closed, or the load was invalidated.
 func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *pinnedDB, loadErr error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
