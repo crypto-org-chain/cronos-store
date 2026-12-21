@@ -148,7 +148,7 @@ func (s *ReadSuite) TestIteratorResultsOutliveMoves() {
 func (s *ReadSuite) TestFeedChangeSet() {
 	s.Require().NoError(s.store.FeedChangeSet(3, testStoreKey, &iavl.ChangeSet{Pairs: []*iavl.KVPair{
 		{Key: []byte("a"), Value: []byte{31}},
-		{Key: []byte("a-longer-key"), Value: []byte{32}},
+		{Key: []byte("a2"), Value: []byte{32}},
 		{Key: []byte("d"), Delete: true},
 		{Key: []byte("g"), Value: []byte{33}},
 	}}))
@@ -156,7 +156,7 @@ func (s *ReadSuite) TestFeedChangeSet() {
 	it, err := s.store.IteratorAtVersion(testStoreKey, nil, nil, versionPtr(3))
 	s.Require().NoError(err)
 	s.Require().Equal([]versiondb.KVPair{
-		kv("a", []byte{31}), kv("a-longer-key", []byte{32}), kv("c", []byte{}), kv("c0", []byte{9}), kv("g", []byte{33}),
+		kv("a", []byte{31}), kv("a2", []byte{32}), kv("c", []byte{}), kv("c0", []byte{9}), kv("g", []byte{33}),
 	}, versiondb.ConsumeIterator(s.T(), it))
 }
 
