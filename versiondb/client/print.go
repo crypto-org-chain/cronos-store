@@ -24,6 +24,7 @@ func PrintChangeSetCmd() *cobra.Command {
 				return err
 			}
 
+			out := cmd.OutOrStdout()
 			return withChangeSetFile(args[0], func(reader Reader) error {
 				if noParseChangeset {
 					// print the version numbers only
@@ -35,7 +36,7 @@ func PrintChangeSetCmd() *cobra.Command {
 							return false, nil
 						}
 
-						fmt.Printf("version: %d\n", version)
+						fmt.Fprintf(out, "version: %d\n", version)
 						return true, nil
 					})
 					return err
@@ -48,13 +49,13 @@ func PrintChangeSetCmd() *cobra.Command {
 					if endVersion > 0 && version >= endVersion {
 						return false, nil
 					}
-					fmt.Printf("version: %d\n", version)
+					fmt.Fprintf(out, "version: %d\n", version)
 					for _, pair := range changeSet.Pairs {
 						js, err := json.Marshal(pair)
 						if err != nil {
 							return false, err
 						}
-						fmt.Println(string(js))
+						fmt.Fprintln(out, string(js))
 					}
 					return true, nil
 				})
