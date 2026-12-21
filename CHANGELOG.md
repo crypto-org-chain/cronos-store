@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- [#173](https://github.com/crypto-org-chain/cronos-store/pull/173) refactor(store): open latest and historical reads through one versionView
 - [#169](https://github.com/crypto-org-chain/cronos-store/pull/169) fix(store): reject unservable historical heights before loading
 - [#164](https://github.com/crypto-org-chain/cronos-store/pull/164) perf(store): reuse cached historical DBs in CacheMultiStoreWithVersion
 - [#106](https://github.com/crypto-org-chain/cronos-store/pull/106) fix(memiavl): reject metadata with no commit info and cache a snapshot-0 marker instead of the initial-version fallback (a writable Load recreates snapshot-0 if its metadata was torn before any commit)
