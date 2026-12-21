@@ -543,6 +543,8 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 					kvsFile := filepath.Join(outDir, fmt.Sprintf("%s-%d", storeKey, version))
 					fpKvs, err := createFile(kvsFile)
 					if err != nil {
+						// release the iterator before the deferred store Close
+						_ = it.Close()
 						return err
 					}
 					kvsWriter := bufio.NewWriter(fpKvs)
