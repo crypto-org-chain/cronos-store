@@ -66,7 +66,7 @@ func NewVersionDBOpts(sstFileWriter bool) *grocksdb.Options {
 // which has user-defined timestamp enabled.
 // The options the db is opened with stay allocated for the life of the process; use NewStore to free them on Close.
 func OpenVersionDB(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
-	s, err := openStore(dir, newDefaultDBOpts(), grocksdb.OpenDbColumnFamilies)
+	s, err := NewStore(dir)
 	return s.db, s.cfHandle, err
 }
 
@@ -75,27 +75,6 @@ func newDefaultDBOpts() *grocksdb.Options {
 	opts.SetCreateIfMissing(true)
 	opts.SetCreateIfMissingColumnFamilies(true)
 	return opts
-}
-
-type openFunc func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error)
-
-// openStore takes ownership of opts; the returned store frees them, and the versiondb column family options, after the db closes.
-func openStore(dir string, opts *grocksdb.Options, open openFunc) (Store, error) {
-	owned := []*grocksdb.Options{opts, NewVersionDBOpts(false)}
-	db, cfHandles, err := open(opts, dir, []string{defaultCFName, VersionDBCFName}, owned)
-	if err != nil {
-		destroyOpts(owned)
-		return Store{}, err
-	}
-	// the db keeps its own handle for the default column family
-	cfHandles[0].Destroy()
-	return Store{db: db, cfHandle: cfHandles[1], opts: owned}, nil
-}
-
-func destroyOpts(opts []*grocksdb.Options) {
-	for _, o := range opts {
-		o.Destroy()
-	}
 }
 
 func compactionDBOpts(rateBytesPerSec int64) *grocksdb.Options {

@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/linxGnu/grocksdb"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/cosmos/cosmos-sdk/store/v2/types"
@@ -68,9 +67,7 @@ func (s *CompactSuite) writeHistory(dir string) {
 	store, err := NewStore(dir)
 	s.Require().NoError(err)
 	defer store.Close()
-	ingestOpts := grocksdb.NewDefaultIngestExternalFileOptions()
-	defer ingestOpts.Destroy()
-	s.Require().NoError(store.db.IngestExternalFileCF(store.cfHandle, sstPaths, ingestOpts))
+	s.Require().NoError(store.IngestExternalFile(sstPaths, false))
 	var changeSet []*types.StoreKVPair
 	for i := 0; i < historyKeys; i++ {
 		if !rewrittenLater(i) {

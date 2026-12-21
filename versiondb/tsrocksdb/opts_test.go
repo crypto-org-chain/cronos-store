@@ -149,9 +149,12 @@ func (s *OptsSuite) TestOpenStoreFreesOptions() {
 	}
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
-			var passed []*grocksdb.Options
+			var passed []any
 			store, err := openStore(s.T().TempDir(), newDefaultDBOpts(), func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
-				passed = append([]*grocksdb.Options{opts}, cfOpts...)
+				passed = []any{opts}
+				for _, o := range cfOpts {
+					passed = append(passed, o)
+				}
 				return tc.open(opts, dir, cfNames, cfOpts)
 			})
 			if tc.wantErr {
@@ -168,16 +171,16 @@ func (s *OptsSuite) TestOpenStoreFreesOptions() {
 func (s *OptsSuite) TestSSTFileWriterFreesOptionsOnDestroy() {
 	w := NewSSTFileWriter(NewVersionDBOpts(true))
 	w.Destroy()
-	s.requireFreed(w.opts)
+	s.requireFreed(w.SSTFileWriter, w.opts, w.envOpts)
 }
 
 // requireFreed reads grocksdb's unexported C handle, which Destroy sets to nil.
-func (s *OptsSuite) requireFreed(opts ...*grocksdb.Options) {
-	s.Require().NotEmpty(opts)
-	for _, o := range opts {
-		c := reflect.ValueOf(o).Elem().FieldByName("c")
-		s.Require().True(c.IsValid(), "grocksdb Options has no c field, update requireFreed")
-		s.Require().True(c.IsNil(), "options not freed")
+func (s *OptsSuite) requireFreed(handles ...any) {
+	s.Require().NotEmpty(handles)
+	for _, h := range handles {
+		c := reflect.ValueOf(h).Elem().FieldByName("c")
+		s.Require().True(c.IsValid(), "%T has no c field, update requireFreed", h)
+		s.Require().True(c.IsNil(), "%T not freed", h)
 	}
 }
 
@@ -200,9 +203,7 @@ func (s *OptsSuite) ingest(dir string, key, value []byte) {
 
 	store, err := NewStore(dir)
 	s.Require().NoError(err)
-	ingestOpts := grocksdb.NewDefaultIngestExternalFileOptions()
-	defer ingestOpts.Destroy()
-	s.Require().NoError(store.db.IngestExternalFileCF(store.cfHandle, []string{sstPath}, ingestOpts))
+	s.Require().NoError(store.IngestExternalFile([]string{sstPath}, false))
 	s.Require().NoError(store.Close())
 }
 

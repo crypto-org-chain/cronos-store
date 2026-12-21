@@ -10,7 +10,6 @@ import (
 
 	"github.com/cosmos/iavl"
 	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
-	"github.com/linxGnu/grocksdb"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
@@ -107,14 +106,11 @@ func (s *ConvertSingleStoreSuite) TestConvertSingleStore() {
 				return
 			}
 
-			db, cfHandle, err := tsrocksdb.OpenVersionDB(s.T().TempDir())
+			versionDB, err := tsrocksdb.NewStore(s.T().TempDir())
 			s.Require().NoError(err)
-			versionDB := tsrocksdb.NewStoreWithDB(db, cfHandle)
 			defer versionDB.Close()
-			ingestOpts := grocksdb.NewDefaultIngestExternalFileOptions()
-			defer ingestOpts.Destroy()
 			// splitting between versions of one key would make the files overlap and fail ingestion
-			s.Require().NoError(db.IngestExternalFileCF(cfHandle, files, ingestOpts))
+			s.Require().NoError(versionDB.IngestExternalFile(files, false))
 			for i := 0; i < tc.keys; i++ {
 				for v, value := range values {
 					version := int64(v + 1)

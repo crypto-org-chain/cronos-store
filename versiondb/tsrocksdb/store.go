@@ -59,6 +59,27 @@ func NewReadOnlyStore(dir string, errorIfWalFileExists bool) (Store, error) {
 	})
 }
 
+type openFunc func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error)
+
+// openStore takes ownership of opts; the returned store frees them, and the versiondb column family options, after the db closes.
+func openStore(dir string, opts *grocksdb.Options, open openFunc) (Store, error) {
+	owned := []*grocksdb.Options{opts, NewVersionDBOpts(false)}
+	db, cfHandles, err := open(opts, dir, []string{defaultCFName, VersionDBCFName}, owned)
+	if err != nil {
+		destroyOpts(owned)
+		return Store{}, err
+	}
+	// the db keeps its own handle for the default column family
+	cfHandles[0].Destroy()
+	return Store{db: db, cfHandle: cfHandles[1], opts: owned}, nil
+}
+
+func destroyOpts(opts []*grocksdb.Options) {
+	for _, o := range opts {
+		o.Destroy()
+	}
+}
+
 func NewStoreWithDB(db *grocksdb.DB, cfHandle *grocksdb.ColumnFamilyHandle) Store {
 	return Store{
 		db:       db,
@@ -241,6 +262,14 @@ func (s Store) Flush() error {
 		s.db.Flush(opts),
 		s.db.FlushCF(s.cfHandle, opts),
 	)
+}
+
+// IngestExternalFile ingests sst files into the versiondb column family.
+func (s Store) IngestExternalFile(files []string, moveFiles bool) error {
+	opts := grocksdb.NewDefaultIngestExternalFileOptions()
+	defer opts.Destroy()
+	opts.SetMoveFiles(moveFiles)
+	return s.db.IngestExternalFileCF(s.cfHandle, files, opts)
 }
 
 // Close does not flush the memtable; call Flush first if durability is needed.
