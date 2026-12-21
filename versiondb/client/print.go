@@ -63,6 +63,6 @@ func PrintChangeSetCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().Bool(flagNoParseChangeset, false, "if parse and output the change set content, otherwise only version numbers are outputted")
-	addVersionRangeFlags(cmd, "End(exclusive) of the version range to print, 0 means no end")
+	addVersionRangeFlags(cmd, "Start of the version range to print", "End(exclusive) of the version range to print, 0 means no end")
 	return cmd
 }

@@ -159,7 +159,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 			return nil
 		},
 	}
-	addVersionRangeFlags(cmd, dumpEndVersionUsage)
+	addVersionRangeFlags(cmd, dumpStartVersionUsage, dumpEndVersionUsage)
 	cmd.Flags().Int(flagConcurrency, runtime.NumCPU(), "Number concurrent goroutines to parallelize the work")
 	cmd.Flags().Int(server.FlagIAVLCacheSize, 781250, "size of the iavl tree cache")
 	cmd.Flags().Int(flagChunkSize, DefaultChunkSize, "size of the block chunk")
@@ -285,7 +285,7 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 			return nil
 		},
 	}
-	addVersionRangeFlags(cmd, dumpEndVersionUsage)
+	addVersionRangeFlags(cmd, dumpStartVersionUsage, dumpEndVersionUsage)
 	cmd.Flags().Int(flagChunkSize, DefaultChunkSize, "size of the block chunk")
 	cmd.Flags().Int(flagZlibLevel, 6, "level of zlib compression, 0: plain data, 1: fast, 9: best, default: 6, if not 0 the output file name will have .zz extension")
 	cmd.Flags().String(flagStores, "", "list of store names, default to the current store list in application")
@@ -545,7 +545,7 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			return nil
 		},
 	}
-	addVersionRangeFlags(cmd, dumpEndVersionUsage)
+	addVersionRangeFlags(cmd, dumpStartVersionUsage, dumpEndVersionUsage)
 	return cmd
 }
 

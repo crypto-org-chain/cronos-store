@@ -39,11 +39,12 @@ func (s *VersionRangeFlagsSuite) TestNegativeVersionRangeRejected() {
 		{"print", PrintChangeSetCmd, func(outDir string) []string { return []string{filepath.Join(outDir, "changeset")} }, false},
 	}
 	testCases := []struct {
-		name string
-		args []string
+		name      string
+		args      []string
+		expErrMsg string
 	}{
-		{"negative start version", []string{"--" + flagStartVersion, "-1"}},
-		{"negative end version", []string{"--" + flagEndVersion, "-1"}},
+		{"negative start version", []string{"--" + flagStartVersion, "-1"}, "invalid start version: -1"},
+		{"negative end version", []string{"--" + flagEndVersion, "-1"}, "invalid end version: -1"},
 	}
 
 	for _, command := range commands {
@@ -53,7 +54,7 @@ func (s *VersionRangeFlagsSuite) TestNegativeVersionRangeRejected() {
 
 				cmd := command.newCmd()
 				cmd.SetArgs(append(command.args(outDir), tc.args...))
-				s.Require().ErrorContains(cmd.Execute(), errMsgInvalidVersionRange)
+				s.Require().ErrorContains(cmd.Execute(), tc.expErrMsg)
 				if command.createsOutDir {
 					s.Require().NoDirExists(outDir)
 				}
