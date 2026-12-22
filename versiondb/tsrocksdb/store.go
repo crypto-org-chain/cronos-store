@@ -258,7 +258,10 @@ func (s Store) IterateHistory(storeKey string, startVersion, endVersion int64, f
 			return fmt.Errorf("invalid internal key length: %X, store: %s", ikey, storeKey)
 		}
 		trailerStart := len(ikey) - internalKeyTrailerSize
-		pair := &iavl.KVPair{Key: copyBytes(ikey[prefixLen : trailerStart-TimestampSize])}
+		tsStart := trailerStart - TimestampSize
+		// decoded from the key because TimestampSlice costs another cgo call per entry
+		version := int64(binary.LittleEndian.Uint64(ikey[tsStart:trailerStart]))
+		pair := &iavl.KVPair{Key: copyBytes(ikey[prefixLen:tsStart])}
 		switch entryType := ikey[trailerStart]; entryType {
 		case entryTypeValue:
 			pair.Value = copyBytes(it.ValueSlice().Data())
@@ -267,7 +270,6 @@ func (s Store) IterateHistory(storeKey string, startVersion, endVersion int64, f
 		default:
 			return fmt.Errorf("unexpected entry type %#x, key: %X, store: %s", entryType, pair.Key, storeKey)
 		}
-		version := int64(binary.LittleEndian.Uint64(it.TimestampSlice().Data()))
 		if err := fn(version, pair); err != nil {
 			return err
 		}
