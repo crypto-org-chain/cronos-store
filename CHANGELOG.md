@@ -3,6 +3,7 @@
 ## UNRELEASED
 
 - [#170](https://github.com/crypto-org-chain/cronos-store/pull/170) fix(versiondb): register range flags in dump-versiondb and open its source read-only
+- [#171](https://github.com/crypto-org-chain/cronos-store/pull/171) fix(versiondb): free RocksDB options leaked by NewVersionDBOpts and NewStore (API breaking: `AppRocksDBOptions` must return new options on each call)
 - [#166](https://github.com/crypto-org-chain/cronos-store/pull/166) perf(versiondb): cut allocations and cgo calls on tsrocksdb reads and writes
 - [#163](https://github.com/crypto-org-chain/cronos-store/pull/163) perf(versiondb): use a native timestamp comparator
 - [#165](https://github.com/crypto-org-chain/cronos-store/pull/165) build(deps): bump grocksdb to v1.11.1 and RocksDB to v11.1.2 (requires RocksDB >= 11.1)

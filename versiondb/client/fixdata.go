@@ -29,11 +29,12 @@ func FixDataCmd(defaultStores []string) *cobra.Command {
 				stores = defaultStores
 			}
 
-			open := tsrocksdb.NewStore
+			var versionDB tsrocksdb.Store
 			if dryRun {
-				open = tsrocksdb.NewReadOnlyStore
+				versionDB, err = tsrocksdb.NewReadOnlyStore(dir, false)
+			} else {
+				versionDB, err = tsrocksdb.NewStore(dir)
 			}
-			versionDB, err := open(dir)
 			if err != nil {
 				return err
 			}

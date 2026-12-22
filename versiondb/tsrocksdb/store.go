@@ -45,26 +45,73 @@ func init() {
 type Store struct {
 	db       *grocksdb.DB
 	cfHandle *grocksdb.ColumnFamilyHandle
+	// options the db was opened with, freed after it closes; nil when the caller opened the db
+	opts []*grocksdb.Options
 
 	// see: https://github.com/crypto-org-chain/cronos-store/issues/1683
 	skipVersionZero bool
 }
 
+// NewStore opens versiondb; Close frees the options it opened with.
 func NewStore(dir string) (Store, error) {
-	db, cfHandle, err := OpenVersionDB(dir)
-	if err != nil {
-		return Store{}, err
-	}
-	return NewStoreWithDB(db, cfHandle), nil
+	return openStore(dir, newDefaultDBOpts(), grocksdb.OpenDbColumnFamilies)
 }
 
-// NewReadOnlyStore opens an existing versiondb without creating it; writes through the store fail.
-func NewReadOnlyStore(dir string) (Store, error) {
-	db, cfHandle, err := OpenVersionDBForReadOnly(dir, false)
+// NewReadOnlyStore opens versiondb in read-only mode; Close frees the options it opened with.
+func NewReadOnlyStore(dir string, errorIfWalFileExists bool) (Store, error) {
+	return openStore(dir, grocksdb.NewDefaultOptions(), func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
+		return grocksdb.OpenDbForReadOnlyColumnFamilies(opts, dir, cfNames, cfOpts, errorIfWalFileExists)
+	})
+}
+
+// OpenVersionDB opens versiondb, the default column family is used for metadata,
+// actually key-value pairs are stored on another column family named with "versiondb",
+// which has user-defined timestamp enabled.
+// The options the db is opened with stay allocated for the life of the process; use NewStore to free them on Close.
+func OpenVersionDB(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
+	s, err := NewStore(dir)
+	return s.db, s.cfHandle, err
+}
+
+// OpenVersionDBForReadOnly open versiondb in readonly mode.
+// The options the db is opened with stay allocated for the life of the process; use NewReadOnlyStore to free them on Close.
+func OpenVersionDBForReadOnly(dir string, errorIfWalFileExists bool) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
+	s, err := NewReadOnlyStore(dir, errorIfWalFileExists)
+	return s.db, s.cfHandle, err
+}
+
+// OpenVersionDBAndTrimHistory opens versiondb similar to `OpenVersionDB`,
+// but it also trim the versions newer than target one, can be used for rollback.
+// The options the db is opened with stay allocated for the life of the process; no Store variant frees them.
+func OpenVersionDBAndTrimHistory(dir string, version int64) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
+	var ts [TimestampSize]byte
+	binary.LittleEndian.PutUint64(ts[:], uint64(version))
+
+	s, err := openStore(dir, newDefaultDBOpts(), func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
+		return grocksdb.OpenDbAndTrimHistory(opts, dir, cfNames, cfOpts, ts[:])
+	})
+	return s.db, s.cfHandle, err
+}
+
+type openFunc func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error)
+
+// openStore takes ownership of opts; the returned store frees them, and the versiondb column family options, after the db closes.
+func openStore(dir string, opts *grocksdb.Options, open openFunc) (Store, error) {
+	owned := []*grocksdb.Options{opts, NewVersionDBOpts(false)}
+	db, cfHandles, err := open(opts, dir, []string{defaultCFName, VersionDBCFName}, owned)
 	if err != nil {
+		destroyOpts(owned)
 		return Store{}, err
 	}
-	return NewStoreWithDB(db, cfHandle), nil
+	// the db keeps its own handle for the default column family
+	cfHandles[0].Destroy()
+	return Store{db: db, cfHandle: cfHandles[1], opts: owned}, nil
+}
+
+func destroyOpts(opts []*grocksdb.Options) {
+	for _, o := range opts {
+		o.Destroy()
+	}
 }
 
 func NewStoreWithDB(db *grocksdb.DB, cfHandle *grocksdb.ColumnFamilyHandle) Store {
@@ -246,10 +293,19 @@ func (s Store) Flush() error {
 	)
 }
 
+// IngestExternalFile ingests sst files into the versiondb column family.
+func (s Store) IngestExternalFile(files []string, moveFiles bool) error {
+	opts := grocksdb.NewDefaultIngestExternalFileOptions()
+	defer opts.Destroy()
+	opts.SetMoveFiles(moveFiles)
+	return s.db.IngestExternalFileCF(s.cfHandle, files, opts)
+}
+
 // Close does not flush the memtable; call Flush first if durability is needed.
 func (s Store) Close() error {
 	s.cfHandle.Destroy()
 	s.db.Close()
+	destroyOpts(s.opts)
 	return nil
 }
 

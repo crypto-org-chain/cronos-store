@@ -25,7 +25,7 @@ func TestTSVersionDB(t *testing.T) {
 
 func TestNewReadOnlyStore(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
-	_, err := NewReadOnlyStore(missing)
+	_, err := NewReadOnlyStore(missing, false)
 	require.Error(t, err)
 	require.NoDirExists(t, missing)
 
@@ -35,7 +35,7 @@ func TestNewReadOnlyStore(t *testing.T) {
 	require.NoError(t, store.PutAtVersion(1, []*types.StoreKVPair{{StoreKey: testStoreKey, Key: []byte("k"), Value: []byte("v")}}))
 	require.NoError(t, store.Close())
 
-	store, err = NewReadOnlyStore(dir)
+	store, err = NewReadOnlyStore(dir, false)
 	require.NoError(t, err)
 	defer store.Close()
 
