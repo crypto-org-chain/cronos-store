@@ -416,6 +416,82 @@ func TestHistoricalDBCacheRefcountPanicReleasesLock(t *testing.T) {
 	}
 }
 
+func TestHistoricalDBCacheReleasesOutsideLock(t *testing.T) {
+	testCases := []struct {
+		name        string
+		run         func(c *historicalDBCache, borrow func(int64) *pinnedDB, versions []int64) error
+		wantRelease int
+	}{
+		{"insert evicts an unborrowed DB", func(c *historicalDBCache, borrow func(int64) *pinnedDB, versions []int64) error {
+			for _, v := range versions {
+				if err := borrow(v).release(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}, 1},
+		{"insert evicts a borrowed DB", func(c *historicalDBCache, borrow func(int64) *pinnedDB, versions []int64) error {
+			held := borrow(versions[0])
+			for _, v := range versions[1:] {
+				if err := borrow(v).release(); err != nil {
+					return err
+				}
+			}
+			return held.release()
+		}, 1},
+		{"close", func(c *historicalDBCache, borrow func(int64) *pinnedDB, versions []int64) error {
+			for _, v := range versions[:2] {
+				if err := borrow(v).release(); err != nil {
+					return err
+				}
+			}
+			return c.close()
+		}, 2},
+		{"invalidate", func(c *historicalDBCache, borrow func(int64) *pinnedDB, versions []int64) error {
+			for _, v := range versions[:2] {
+				if err := borrow(v).release(); err != nil {
+					return err
+				}
+			}
+			return c.invalidate()
+		}, 2},
+		{"evictBelow", func(c *historicalDBCache, borrow func(int64) *pinnedDB, versions []int64) error {
+			for _, v := range versions[:2] {
+				if err := borrow(v).release(); err != nil {
+					return err
+				}
+			}
+			c.evictBelow(versions[1])
+			return nil
+		}, 1},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, versions := newTestStore(t, 3)
+			t.Cleanup(func() { store.Close() })
+			cache := newHistoricalDBCache(2, log.NewNopLogger())
+			released := 0
+			cache.releaseDB = func(db *pinnedDB) error {
+				require.True(t, cache.mu.TryLock(), "an evicted DB was released while c.mu was held")
+				cache.mu.Unlock()
+				released++
+				return db.release()
+			}
+			borrow := func(v int64) *pinnedDB {
+				db, err := cache.borrow(v, pinLoad(func() (*memiavl.DB, error) {
+					return loadAtVersion(store.dir, store.opts, store.chainId, v)
+				}))
+				require.NoError(t, err)
+				return db
+			}
+
+			require.NoError(t, tc.run(cache, borrow, versions))
+			require.Equal(t, tc.wantRelease, released)
+			require.NoError(t, cache.close())
+		})
+	}
+}
+
 func TestHistoricalDBCacheCloseMidLoad(t *testing.T) {
 	store, versions := newTestStore(t, 2)
 	t.Cleanup(func() { store.Close() })

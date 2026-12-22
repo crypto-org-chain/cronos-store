@@ -20,13 +20,14 @@ type historicalDBEntry struct {
 
 // historicalDBCache is a small bounded LRU cache of read-only DBs keyed by version.
 type historicalDBCache struct {
-	mu      sync.Mutex
-	maxSize int
-	entries []historicalDBEntry // index 0 is most-recently used
-	loading map[int64]*historicalDBLoad
-	closed  bool
-	loadSem chan struct{} // bounds concurrent slow-path loads to maxSize
-	logger  log.Logger
+	mu        sync.Mutex // never held across a DB close, which can take milliseconds
+	maxSize   int
+	entries   []historicalDBEntry // index 0 is most-recently used
+	loading   map[int64]*historicalDBLoad
+	closed    bool
+	loadSem   chan struct{} // bounds concurrent slow-path loads to maxSize
+	logger    log.Logger
+	releaseDB func(*pinnedDB) error
 }
 
 // historicalDBLoad is an in-flight load that concurrent misses for the same
@@ -48,10 +49,11 @@ func newHistoricalDBCache(maxSize int, logger log.Logger) *historicalDBCache {
 		maxSize = defaultHistoricalDBCacheSize
 	}
 	return &historicalDBCache{
-		maxSize: maxSize,
-		loading: make(map[int64]*historicalDBLoad),
-		loadSem: make(chan struct{}, maxSize),
-		logger:  logger,
+		maxSize:   maxSize,
+		loading:   make(map[int64]*historicalDBLoad),
+		loadSem:   make(chan struct{}, maxSize),
+		logger:    logger,
+		releaseDB: (*pinnedDB).release,
 	}
 }
 
@@ -113,9 +115,14 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 	call.err = errHistoricalDBLoadAborted
 	defer func() {
 		defer close(call.done)
-		c.publish(version, call, db, loadErr)
+		evicted := c.publish(version, call, db, loadErr)
 		if call.db == nil && db != nil {
 			db.releaseLogged(c.logger)
+		}
+		if evicted != nil {
+			if err := c.releaseAll(evicted); err != nil {
+				c.logger.Error("failed to close read-only DB", "err", err)
+			}
 		}
 	}()
 
@@ -128,7 +135,8 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 }
 
 // publish sets call's result, and caches db unless the load failed, the cache closed, or the load was invalidated.
-func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *pinnedDB, loadErr error) {
+// It returns the DB that caching evicted, if any, for the caller to release after unlocking c.mu.
+func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *pinnedDB, loadErr error) (evicted *pinnedDB) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// Removing the load and inserting the entry under one lock means later
@@ -148,62 +156,76 @@ func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *p
 		call.db, call.err = db, nil
 	default:
 		db.retain(1 + call.waiters)
-		c.insert(version, db)
+		evicted = c.insert(version, db)
 		call.db, call.err = db, nil
 	}
+	return evicted
 }
 
-// insert evicts the LRU entry when full. Caller must hold c.mu.
-func (c *historicalDBCache) insert(version int64, db *pinnedDB) {
+// insert evicts the LRU entry when full and returns its DB, whose cache reference the caller releases after unlocking c.mu.
+// Caller must hold c.mu.
+func (c *historicalDBCache) insert(version int64, db *pinnedDB) (evicted *pinnedDB) {
 	if len(c.entries) >= c.maxSize {
-		oldest := c.entries[len(c.entries)-1]
+		evicted = c.entries[len(c.entries)-1].db
 		c.entries = c.entries[:len(c.entries)-1]
-		oldest.db.releaseLogged(c.logger) // if borrowed, it closes on its last release
 	}
 	c.entries = append([]historicalDBEntry{{version: version, db: db}}, c.entries...)
+	return evicted
 }
 
 // close drains the cache and rejects later borrows.
 func (c *historicalDBCache) close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.closed = true
-	return c.evictLocked(evictAll)
+	evicted := c.evictLocked(evictAll)
+	c.mu.Unlock()
+	return c.releaseAll(evicted...)
 }
 
 // invalidate drains the cache and makes in-flight loads serve their result uncached,
 // for when the directory the DBs are mapped over is being replaced.
 func (c *historicalDBCache) invalidate() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	clear(c.loading) // later borrowers start a fresh load instead of joining one over the old files
-	return c.evictLocked(evictAll)
+	evicted := c.evictLocked(evictAll)
+	c.mu.Unlock()
+	return c.releaseAll(evicted...)
 }
 
 // evictBelow drops heights below earliest, which reads reject, so they stop pinning deleted snapshot files.
 func (c *historicalDBCache) evictBelow(earliest int64) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := c.evictLocked(func(e historicalDBEntry) bool { return e.version < earliest }); err != nil {
+	evicted := c.evictLocked(func(e historicalDBEntry) bool { return e.version < earliest })
+	c.mu.Unlock()
+	if err := c.releaseAll(evicted...); err != nil {
 		c.logger.Error("failed to close pruned historical DB", "err", err)
 	}
 }
 
 func evictAll(historicalDBEntry) bool { return true }
 
-// evictLocked drops the cache's reference to the entries drop selects; borrowed ones close on their last release.
-func (c *historicalDBCache) evictLocked(drop func(historicalDBEntry) bool) error {
-	var errs []error
+// evictLocked unlists the entries drop selects and returns their DBs, whose cache references the caller releases after unlocking c.mu.
+func (c *historicalDBCache) evictLocked(drop func(historicalDBEntry) bool) []*pinnedDB {
+	var evicted []*pinnedDB
 	kept := c.entries[:0]
 	for _, e := range c.entries {
 		if drop(e) {
-			errs = append(errs, e.db.release())
+			evicted = append(evicted, e.db)
 		} else {
 			kept = append(kept, e)
 		}
 	}
 	clear(c.entries[len(kept):])
 	c.entries = kept
+	return evicted
+}
+
+// releaseAll drops the cache's references to evicted DBs; a borrowed one closes on its last release.
+func (c *historicalDBCache) releaseAll(evicted ...*pinnedDB) error {
+	var errs []error
+	for _, db := range evicted {
+		errs = append(errs, c.releaseDB(db))
+	}
 	return stderrors.Join(errs...)
 }
 
