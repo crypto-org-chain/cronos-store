@@ -3,6 +3,7 @@ package memiavl
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strconv"
 	"testing"
 	"unsafe"
@@ -345,11 +346,7 @@ func TestGetByIndex(t *testing.T) {
 	}
 
 	// test persisted tree
-	dir := t.TempDir()
-	require.NoError(t, tree.WriteSnapshot(dir))
-	snapshot, err := OpenSnapshot(dir)
-	require.NoError(t, err)
-	ptree := NewFromSnapshot(snapshot, true, 0)
+	ptree := NewFromSnapshot(openTestSnapshot(t, tree), true, 0)
 	defer ptree.Close()
 
 	for i, pair := range changes.Pairs {
@@ -360,6 +357,26 @@ func TestGetByIndex(t *testing.T) {
 		k, v := ptree.GetByIndex(idx)
 		require.Equal(t, pair.Key, k)
 		require.Equal(t, pair.Value, v)
+	}
+
+	// -(1<<32)+5 truncates to 5 as uint32, so only the negative check rejects it
+	outOfRange := []int64{-1, -(1 << 32) + 5, 20, math.MaxUint32}
+	requireNoLeafAt(t, tree, outOfRange...)
+	requireNoLeafAt(t, ptree, outOfRange...)
+
+	// an in-memory root over a persisted right subtree: an index past the root's size must not read outside that subtree
+	ptree.ApplyChangeSet(ChangeSet{Pairs: []*KVPair{{Key: changes.Pairs[0].Key, Delete: true}}})
+	requireNoLeafAt(t, ptree, 19, math.MaxUint32)
+	k, _ := ptree.GetByIndex(18)
+	require.Equal(t, changes.Pairs[19].Key, k)
+}
+
+func requireNoLeafAt(t *testing.T, tree *Tree, indices ...int64) {
+	t.Helper()
+	for _, index := range indices {
+		k, v := tree.GetByIndex(index)
+		require.Nil(t, k, "index %d", index)
+		require.Nil(t, v, "index %d", index)
 	}
 }
 
