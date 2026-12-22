@@ -29,6 +29,7 @@ import (
 const (
 	testOtherStoreKey         = "staking"
 	errMsgInvalidVersionRange = "invalid version range"
+	errMsgChunkSizeZero       = "invalid --chunk-size: 0, must be at least 1"
 	errMsgReadFailed          = "read failed"
 )
 
@@ -321,6 +322,24 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			args:      []string{"--" + flagStartVersion, "5"},
 			expErrMsg: errMsgInvalidVersionRange,
 		},
+		{
+			name:        "chunks split the range without changing the output",
+			malleate:    populate,
+			args:        []string{"--" + flagStartVersion, "1", "--" + flagEndVersion, "4", "--" + flagChunkSize, "2"},
+			expVersions: []int64{1, 2, 3},
+		},
+		{
+			name:        "one version per chunk",
+			malleate:    populate,
+			args:        []string{"--" + flagStartVersion, "1", "--" + flagEndVersion, "4", "--" + flagChunkSize, "1"},
+			expVersions: []int64{1, 2, 3},
+		},
+		{
+			name:      "chunk-size 0 is rejected before opening the db",
+			malleate:  func(string) {},
+			args:      []string{"--" + flagStartVersion, "1", "--" + flagChunkSize, "0"},
+			expErrMsg: errMsgChunkSizeZero,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -386,7 +405,7 @@ func (s *DumpCmdSuite) TestDumpCmdsRejectInvalidFlags() {
 			name:      "dump rejects zero chunk size",
 			newCmd:    DumpChangeSetCmd,
 			args:      []string{"--" + flagChunkSize, "0"},
-			expErrMsg: "invalid --chunk-size: 0, must be at least 1",
+			expErrMsg: errMsgChunkSizeZero,
 		},
 		{
 			name:      "dump rejects zero concurrency",
@@ -417,7 +436,7 @@ func (s *DumpCmdSuite) TestDumpCmdsRejectInvalidFlags() {
 			name:      "dump-memiavl rejects zero chunk size",
 			newCmd:    DumpMemiavlChangeSetCmd,
 			args:      []string{"--" + flagChunkSize, "0"},
-			expErrMsg: "invalid --chunk-size: 0, must be at least 1",
+			expErrMsg: errMsgChunkSizeZero,
 		},
 		{
 			name:      "dump-memiavl creates no output dir when the db fails to load",

@@ -31,6 +31,9 @@ import (
 
 const DefaultChunkSize = 1000000
 
+// defaultVersionDBChunkSize bounds dump-versiondb's memory to the writes of this many versions per store.
+const defaultVersionDBChunkSize = 100
+
 func DumpChangeSetCmd(opts Options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "dump outDir",
@@ -500,6 +503,10 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			chunkSize, err := getPositiveIntFlag(cmd, flagChunkSize)
+			if err != nil {
+				return err
+			}
 			versionDB, err := tsrocksdb.NewReadOnlyStore(dir)
 			if err != nil {
 				return err
@@ -520,35 +527,49 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			}
 
 			for _, storeKey := range defaultStores {
-				// one pass over the store holds all its writes in the range in memory
-				writes := make(map[int64][]*iavl.KVPair)
-				if err := versionDB.IterateHistory(storeKey, versions.start, versions.end, func(version int64, pair *iavl.KVPair) error {
-					if !pair.Delete {
-						writes[version] = append(writes[version], pair)
+				for chunkStart := versions.start; chunkStart < versions.end; {
+					chunkEnd := versions.end
+					if chunkEnd-chunkStart > int64(chunkSize) {
+						chunkEnd = chunkStart + int64(chunkSize)
 					}
-					return nil
-				}); err != nil {
-					return err
-				}
-				for version := versions.start; version < versions.end; version++ {
-					fmt.Fprintf(out, "begin dumping versiondb changeset %s at version %d\n", storeKey, version)
-					kvsFile := filepath.Join(outDir, fmt.Sprintf("%s-%d", storeKey, version))
-					if err := writeChangeSetFile(kvsFile, version, writes[version]); err != nil {
+					if err := dumpVersionDBChunk(out, versionDB, storeKey, chunkStart, chunkEnd, outDir); err != nil {
 						return err
 					}
-					delete(writes, version)
-					fmt.Fprintf(out, "finish dumping versiondb changeset %s at version %d\n", storeKey, version)
+					chunkStart = chunkEnd
 				}
 			}
 			return nil
 		},
 	}
 	addVersionRangeFlags(cmd, dumpStartVersionUsage+", required", dumpEndVersionUsage)
+	cmd.Flags().Int(flagChunkSize, defaultVersionDBChunkSize, "number of versions read in one pass over a store; memory holds their writes")
 	// every version in the range gets a file per store, so an implicit start of 0 would scan the whole chain
 	if err := cmd.MarkFlagRequired(flagStartVersion); err != nil {
 		panic(err)
 	}
 	return cmd
+}
+
+// dumpVersionDBChunk writes one file per version in [startVersion, endVersion), empty if nothing was written there.
+func dumpVersionDBChunk(out io.Writer, versionDB tsrocksdb.Store, storeKey string, startVersion, endVersion int64, outDir string) error {
+	writes := make(map[int64][]*iavl.KVPair)
+	if err := versionDB.IterateHistory(storeKey, startVersion, endVersion, func(version int64, pair *iavl.KVPair) error {
+		if !pair.Delete {
+			writes[version] = append(writes[version], pair)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for version := startVersion; version < endVersion; version++ {
+		fmt.Fprintf(out, "begin dumping versiondb changeset %s at version %d\n", storeKey, version)
+		kvsFile := filepath.Join(outDir, fmt.Sprintf("%s-%d", storeKey, version))
+		if err := writeChangeSetFile(kvsFile, version, writes[version]); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "finish dumping versiondb changeset %s at version %d\n", storeKey, version)
+	}
+	return nil
 }
 
 func writeChangeSetFile(outputFile string, version int64, pairs []*iavl.KVPair) (returnErr error) {
