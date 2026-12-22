@@ -1,9 +1,9 @@
 package client
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -29,6 +29,8 @@ import (
 const (
 	testOtherStoreKey         = "staking"
 	errMsgInvalidVersionRange = "invalid version range"
+	errMsgChunkSizeZero       = "invalid --chunk-size: 0, must be at least 1"
+	errMsgReadFailed          = "read failed"
 )
 
 type DumpCmdSuite struct {
@@ -106,6 +108,7 @@ func (s *DumpCmdSuite) TestDumpChangeSetCmd() {
 			if tc.expErrMsg != "" {
 				s.Require().EqualError(err, tc.expErrMsg)
 				s.Require().False(opened, "flags must be validated before the db is opened")
+				s.Require().NoDirExists(outDir)
 				return
 			}
 			s.Require().NoError(err)
@@ -188,9 +191,8 @@ func (s *DumpCmdSuite) TestDumpMemiavlChangeSetCmd() {
 				"skip unknown store unknown\n",
 		},
 		{
-			name:      "empty wal dumps nothing",
+			name:      "empty wal creates no output dir",
 			home:      emptyHome,
-			expFiles:  map[string]map[int64][]*iavl.KVPair{},
 			expOutput: "memiavl wal is empty, nothing to dump\n",
 		},
 		{
@@ -221,6 +223,7 @@ func (s *DumpCmdSuite) TestDumpMemiavlChangeSetCmd() {
 			out, err := s.execute(DumpMemiavlChangeSetCmd(Options{DefaultStores: []string{testStoreKey, testOtherStoreKey}}), caseHome, args)
 			if tc.expErrMsg != "" {
 				s.Require().EqualError(err, tc.expErrMsg)
+				s.Require().NoDirExists(outDir)
 				return
 			}
 			s.Require().NoError(err)
@@ -237,7 +240,10 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			{StoreKey: testStoreKey, Key: []byte("b"), Value: []byte("b2")},
 			{StoreKey: testOtherStoreKey, Key: []byte("x"), Value: []byte("x2")},
 		},
-		3: {{StoreKey: testStoreKey, Key: []byte("a"), Value: []byte("a3")}},
+		3: {
+			{StoreKey: testStoreKey, Key: []byte("a"), Value: []byte("a3")},
+			{StoreKey: testStoreKey, Key: []byte("b"), Delete: true},
+		},
 	}
 	populate := func(dir string) {
 		store, err := tsrocksdb.NewStore(dir)
@@ -245,7 +251,11 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 		for version := int64(1); version <= 3; version++ {
 			s.Require().NoError(store.PutAtVersion(version, changeSets[version]))
 		}
+		s.Require().NoError(store.Flush())
 		s.Require().NoError(store.Close())
+		ssts, err := filepath.Glob(filepath.Join(dir, "*.sst"))
+		s.Require().NoError(err)
+		s.Require().NotEmpty(ssts, "the dump must read flushed SST files")
 	}
 	expDumps := map[string]map[int64][]*iavl.KVPair{
 		testStoreKey: {
@@ -316,6 +326,18 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			args:      []string{"--" + flagStartVersion, "5"},
 			expErrMsg: errMsgInvalidVersionRange,
 		},
+		{
+			name:        "passes split the range without changing the output",
+			malleate:    populate,
+			args:        []string{"--" + flagStartVersion, "1", "--" + flagEndVersion, "4", "--" + flagVersionsPerPass, "2"},
+			expVersions: []int64{1, 2, 3},
+		},
+		{
+			name:      "versions-per-pass 0 is rejected before opening the db",
+			malleate:  func(string) {},
+			args:      []string{"--" + flagStartVersion, "1", "--" + flagVersionsPerPass, "0"},
+			expErrMsg: "invalid --versions-per-pass: 0, must be at least 1",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -353,6 +375,100 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 	}
 }
 
+func (s *DumpCmdSuite) TestDumpCmdsRejectInvalidFlags() {
+	var (
+		opened bool
+		db     dbm.DB
+	)
+	opts := Options{
+		DefaultStores: []string{testStoreKey},
+		OpenReadOnlyDB: func(string, dbm.BackendType) (dbm.DB, error) {
+			opened = true
+			if db == nil {
+				return nil, errors.New("open failed")
+			}
+			return db, nil
+		},
+	}
+
+	testCases := []struct {
+		name      string
+		newCmd    func(Options) *cobra.Command
+		args      []string
+		db        dbm.DB
+		expErrMsg string
+		expOpened bool
+	}{
+		{
+			name:      "dump rejects zero chunk size",
+			newCmd:    DumpChangeSetCmd,
+			args:      []string{"--" + flagChunkSize, "0"},
+			expErrMsg: errMsgChunkSizeZero,
+		},
+		{
+			name:      "dump rejects zero concurrency",
+			newCmd:    DumpChangeSetCmd,
+			args:      []string{"--" + flagConcurrency, "0"},
+			expErrMsg: "invalid --concurrency: 0, must be at least 1",
+		},
+		{
+			name:      "dump rejects negative concurrency",
+			newCmd:    DumpChangeSetCmd,
+			args:      []string{"--" + flagConcurrency, "-1"},
+			expErrMsg: "invalid --concurrency: -1, must be at least 1",
+		},
+		{
+			name:      "dump opens the db once flags are valid",
+			newCmd:    DumpChangeSetCmd,
+			expErrMsg: "open failed",
+			expOpened: true,
+		},
+		{
+			name:      "dump creates no output dir when resolving the range fails",
+			newCmd:    DumpChangeSetCmd,
+			db:        unreadableDB{dbm.NewMemDB()},
+			expErrMsg: errMsgReadFailed,
+			expOpened: true,
+		},
+		{
+			name:      "dump-memiavl rejects zero chunk size",
+			newCmd:    DumpMemiavlChangeSetCmd,
+			args:      []string{"--" + flagChunkSize, "0"},
+			expErrMsg: errMsgChunkSizeZero,
+		},
+		{
+			name:      "dump-memiavl creates no output dir when the db fails to load",
+			newCmd:    DumpMemiavlChangeSetCmd,
+			expErrMsg: "memiavl.db",
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			opened, db = false, tc.db
+			outDir := filepath.Join(s.T().TempDir(), "out")
+			_, err := s.execute(tc.newCmd(opts), s.T().TempDir(), append([]string{outDir}, tc.args...))
+			s.Require().ErrorContains(err, tc.expErrMsg)
+			s.Require().Equal(tc.expOpened, opened)
+			s.Require().NoDirExists(outDir)
+		})
+	}
+}
+
+type unreadableDB struct{ dbm.DB }
+
+func (unreadableDB) Get([]byte) ([]byte, error) { return nil, errors.New(errMsgReadFailed) }
+
+func (unreadableDB) Has([]byte) (bool, error) { return false, errors.New(errMsgReadFailed) }
+
+func (unreadableDB) Iterator(_, _ []byte) (dbm.Iterator, error) {
+	return nil, errors.New(errMsgReadFailed)
+}
+
+func (unreadableDB) ReverseIterator(_, _ []byte) (dbm.Iterator, error) {
+	return nil, errors.New(errMsgReadFailed)
+}
+
 func (s *DumpCmdSuite) execute(cmd *cobra.Command, home string, args []string) (string, error) {
 	serverCtx := server.NewDefaultContext()
 	serverCtx.Viper.Set(flags.FlagHome, home)
@@ -363,7 +479,11 @@ func (s *DumpCmdSuite) execute(cmd *cobra.Command, home string, args []string) (
 	return out.String(), err
 }
 
+// readDumps returns nil if dir does not exist.
 func (s *DumpCmdSuite) readDumps(dir string) map[string]map[int64][]*iavl.KVPair {
+	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	dumps := make(map[string]map[int64][]*iavl.KVPair)
 	s.Require().NoError(filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
@@ -386,54 +506,7 @@ func (s *DumpCmdSuite) readDumps(dir string) map[string]map[int64][]*iavl.KVPair
 	return dumps
 }
 
-func (s *DumpCmdSuite) TestVersionPairs() {
-	store, err := tsrocksdb.NewStore(s.T().TempDir())
-	s.Require().NoError(err)
-	defer store.Close()
-	s.Require().NoError(store.PutAtVersion(1, []*types.StoreKVPair{
-		{StoreKey: testStoreKey, Key: []byte("k0"), Value: []byte("v1")},
-		{StoreKey: testStoreKey, Key: []byte("k1"), Value: []byte("v1")},
-	}))
-	s.Require().NoError(store.PutAtVersion(2, []*types.StoreKVPair{
-		{StoreKey: testStoreKey, Key: []byte("k1"), Value: []byte("v2")},
-		{StoreKey: testStoreKey, Key: []byte("k2"), Value: []byte("v2")},
-	}))
-
-	testCases := []struct {
-		name     string
-		version  int64
-		expPairs []*iavl.KVPair
-	}{
-		{"first version", 1, []*iavl.KVPair{
-			{Key: []byte("k0"), Value: []byte("v1")},
-			{Key: []byte("k1"), Value: []byte("v1")},
-		}},
-		{"skips keys last written at an older version", 2, []*iavl.KVPair{
-			{Key: []byte("k1"), Value: []byte("v2")},
-			{Key: []byte("k2"), Value: []byte("v2")},
-		}},
-		{"version without writes", 3, nil},
-	}
-	for _, tc := range testCases {
-		s.Run(tc.name, func() {
-			pairs, err := versionPairs(store, testStoreKey, tc.version)
-			s.Require().NoError(err)
-			s.Require().Equal(tc.expPairs, pairs)
-
-			name := filepath.Join(s.T().TempDir(), "changeset")
-			s.Require().NoError(writeChangeSetFile(name, tc.version, &iavl.ChangeSet{Pairs: pairs}))
-			fp, err := os.Open(name)
-			s.Require().NoError(err)
-			defer fp.Close()
-			version, _, changeSet, err := ReadChangeSet(bufio.NewReader(fp), true)
-			s.Require().NoError(err)
-			s.Require().Equal(tc.version, version)
-			s.Require().Equal(tc.expPairs, changeSet.Pairs)
-		})
-	}
-
-	s.Run("unwritable file", func() {
-		err := writeChangeSetFile(filepath.Join(s.T().TempDir(), "missing", "changeset"), 1, &iavl.ChangeSet{})
-		s.Require().ErrorIs(err, os.ErrNotExist)
-	})
+func (s *DumpCmdSuite) TestWriteChangeSetFileMissingDir() {
+	err := writeChangeSetFile(filepath.Join(s.T().TempDir(), "missing", "changeset"), 1, &iavl.ChangeSet{})
+	s.Require().ErrorIs(err, os.ErrNotExist)
 }

@@ -225,6 +225,66 @@ func (s Store) ReverseIteratorAtVersion(storeKey string, start, end []byte, vers
 	return s.iteratorAtVersion(storeKey, start, end, version, true)
 }
 
+// An internal key ends with an 8-byte trailer after the timestamp: the sequence number, with the entry type in its low byte.
+// The store writes only Put and DeleteCFWithTS, so other types are reported as errors.
+const (
+	internalKeyTrailerSize = 8
+
+	entryTypeValue                 = 0x1
+	entryTypeDeletionWithTimestamp = 0x14
+)
+
+// IterateHistory calls fn for each write and delete in storeKey at a version in [startVersion, endVersion),
+// in key order and newest version first per key, in one pass over the store; fn owns the pair.
+func (s Store) IterateHistory(storeKey string, startVersion, endVersion int64, fn func(version int64, pair *iavl.KVPair) error) error {
+	if startVersion < 0 || startVersion >= endVersion {
+		return fmt.Errorf("invalid version range [%d, %d)", startVersion, endVersion)
+	}
+
+	lastVersion := endVersion - 1
+	readOpts := newTSReadOptions(&lastVersion)
+	defer readOpts.Destroy()
+	var startTS [TimestampSize]byte
+	binary.LittleEndian.PutUint64(startTS[:], uint64(startVersion))
+	readOpts.SetIterStartTimestamp(startTS[:])
+	lower := prependStoreKey(storeKey, nil)
+	readOpts.SetIterateLowerBound(lower)
+	readOpts.SetIterateUpperBound(cpIncr(lower))
+
+	it := s.db.NewIteratorCF(readOpts, s.cfHandle)
+	defer it.Close()
+
+	// with iter_start_ts set, keys are internal keys: store prefix | key | ts | trailer
+	// RocksDB returns only the newest rewrite of a key at one version, so no dedupe is needed
+	minLen := len(lower) + TimestampSize + internalKeyTrailerSize
+	for it.SeekToFirst(); it.Valid(); it.Next() {
+		ikey := it.KeySlice().Data()
+		if len(ikey) < minLen {
+			return fmt.Errorf("invalid internal key length: %X, store: %s", ikey, storeKey)
+		}
+		trailerStart := len(ikey) - internalKeyTrailerSize
+		version := binary.LittleEndian.Uint64(ikey[trailerStart-TimestampSize : trailerStart])
+		key := ikey[len(lower) : trailerStart-TimestampSize]
+		if s.skipVersionZero && version == 0 {
+			continue
+		}
+
+		pair := &iavl.KVPair{Key: copyBytes(key)}
+		switch entryType := ikey[trailerStart]; entryType {
+		case entryTypeValue:
+			pair.Value = copyBytes(it.ValueSlice().Data())
+		case entryTypeDeletionWithTimestamp:
+			pair.Delete = true
+		default:
+			return fmt.Errorf("unexpected entry type %#x, key: %X, store: %s", entryType, pair.Key, storeKey)
+		}
+		if err := fn(int64(version), pair); err != nil {
+			return err
+		}
+	}
+	return it.Err()
+}
+
 // FeedChangeSet is used to migrate legacy change sets into versiondb
 func (s Store) FeedChangeSet(version int64, store string, changeSet *iavl.ChangeSet) error {
 	var ts [TimestampSize]byte

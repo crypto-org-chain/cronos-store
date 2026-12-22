@@ -3,6 +3,7 @@ package client
 import (
 	"fmt"
 	"io"
+	"iter"
 
 	"github.com/spf13/cobra"
 )
@@ -21,6 +22,7 @@ const (
 	flagSave             = "save"
 	flagNoParseChangeset = "no-parse-changeset"
 	flagChunkSize        = "chunk-size"
+	flagVersionsPerPass  = "versions-per-pass"
 	flagZlibLevel        = "zlib-level"
 	flagSSTFileSize      = "sst-file-size"
 	flagMoveFiles        = "move-files"
@@ -51,6 +53,36 @@ func addVersionRangeFlags(cmd *cobra.Command, startUsage, endUsage string) {
 // versionRange is the half-open range [start, end); an end of 0 leaves it open.
 type versionRange struct {
 	start, end int64
+}
+
+// chunks yields consecutive ranges of at most size versions; r.end must be resolved, and start+size may overflow, so it is never computed.
+func (r versionRange) chunks(size int) iter.Seq[versionRange] {
+	if size < 1 {
+		panic(fmt.Sprintf("chunk size must be at least 1, got %d", size))
+	}
+	return func(yield func(versionRange) bool) {
+		for start := r.start; start < r.end; {
+			end := r.end
+			if end-start > int64(size) {
+				end = start + int64(size)
+			}
+			if !yield(versionRange{start: start, end: end}) {
+				return
+			}
+			start = end
+		}
+	}
+}
+
+func getPositiveIntFlag(cmd *cobra.Command, name string) (int, error) {
+	v, err := cmd.Flags().GetInt(name)
+	if err != nil {
+		return 0, err
+	}
+	if v < 1 {
+		return 0, fmt.Errorf("invalid --%s: %d, must be at least 1", name, v)
+	}
+	return v, nil
 }
 
 func parseVersionRange(cmd *cobra.Command) (versionRange, error) {

@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -119,6 +120,44 @@ func (s *VersionRangeSuite) TestCheckNonEmpty() {
 				return
 			}
 			s.Require().NoError(err)
+		})
+	}
+}
+
+func (s *VersionRangeSuite) TestChunks() {
+	testCases := []struct {
+		name      string
+		versions  versionRange
+		size      int
+		stopAfter int
+		expChunks []versionRange
+		expPanic  bool
+	}{
+		{name: "even split", versions: versionRange{start: 1, end: 5}, size: 2, expChunks: []versionRange{{1, 3}, {3, 5}}},
+		{name: "short last chunk", versions: versionRange{start: 1, end: 6}, size: 2, expChunks: []versionRange{{1, 3}, {3, 5}, {5, 6}}},
+		{name: "one version per chunk", versions: versionRange{start: 4, end: 6}, size: 1, expChunks: []versionRange{{4, 5}, {5, 6}}},
+		{name: "size beyond the range", versions: versionRange{start: 4, end: 6}, size: 10, expChunks: []versionRange{{4, 6}}},
+		{name: "huge size does not overflow", versions: versionRange{start: 1 << 62, end: 1<<62 + 3}, size: math.MaxInt, expChunks: []versionRange{{1 << 62, 1<<62 + 3}}},
+		{name: "empty range", versions: versionRange{start: 3, end: 3}, size: 2},
+		{name: "breaking out of the loop stops the chunks", versions: versionRange{start: 1, end: 6}, size: 2, stopAfter: 1, expChunks: []versionRange{{1, 3}}},
+		{name: "zero size panics", versions: versionRange{start: 1, end: 3}, size: 0, expPanic: true},
+		{name: "negative size panics", versions: versionRange{start: 1, end: 3}, size: -1, expPanic: true},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			if tc.expPanic {
+				s.Require().Panics(func() { tc.versions.chunks(tc.size) })
+				return
+			}
+			var got []versionRange
+			for c := range tc.versions.chunks(tc.size) {
+				got = append(got, c)
+				if len(got) == tc.stopAfter {
+					break
+				}
+			}
+			s.Require().Equal(tc.expChunks, got)
 		})
 	}
 }
