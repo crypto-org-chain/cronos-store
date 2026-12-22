@@ -492,6 +492,75 @@ func TestHistoricalDBCacheReleasesOutsideLock(t *testing.T) {
 	}
 }
 
+func TestHistoricalDBCacheWaitersSkipLoaderReleases(t *testing.T) {
+	testCases := []struct {
+		name     string
+		cacheOld bool                             // cache an unborrowed DB first, for the load's insert to evict
+		midLoad  func(c *historicalDBCache) error // runs while the load is blocked
+		wantErr  error
+	}{
+		{"insert evicts a cached DB", true, func(*historicalDBCache) error { return nil }, nil},
+		{"cache closed mid-load", false, (*historicalDBCache).close, errHistoricalDBCacheClosed},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, versions := newTestStore(t, 2)
+			t.Cleanup(func() { store.Close() })
+			cache := newHistoricalDBCache(1, log.NewNopLogger())
+			loadVersion := func(v int64) func() (*memiavl.DB, error) {
+				return func() (*memiavl.DB, error) { return loadAtVersion(store.dir, store.opts, store.chainId, v) }
+			}
+			if tc.cacheOld {
+				db, err := cache.borrow(versions[0], pinLoad(loadVersion(versions[0])))
+				require.NoError(t, err)
+				require.NoError(t, db.release())
+			}
+
+			// Only the first release blocks: the loader's release after it woke the waiters.
+			var once sync.Once
+			releasing, unblockRelease := make(chan struct{}), make(chan struct{})
+			cache.releaseDB = func(db *pinnedDB) error {
+				once.Do(func() {
+					close(releasing)
+					<-unblockRelease
+				})
+				return db.release()
+			}
+			unblockLoad := make(chan struct{})
+			pending, _ := borrowJoined(t, cache, versions[1], 2, gatedLoad(unblockLoad, loadVersion(versions[1])))
+			results := make(chan borrowResult, len(pending))
+			for _, ch := range pending {
+				go func() { results <- <-ch }()
+			}
+			require.NoError(t, tc.midLoad(cache))
+			close(unblockLoad)
+
+			select {
+			case <-releasing:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the loader never released a DB")
+			}
+			got := make([]borrowResult, 0, len(pending))
+			select {
+			case r := <-results:
+				got = append(got, r)
+			case <-time.After(10 * time.Second):
+				t.Fatal("a joined waiter waited on the loader's release")
+			}
+			close(unblockRelease)
+			got = append(got, <-results)
+			for _, r := range got {
+				require.Nil(t, r.panicVal)
+				require.ErrorIs(t, r.err, tc.wantErr)
+				if r.db != nil {
+					require.NoError(t, r.db.release())
+				}
+			}
+			require.NoError(t, cache.close())
+		})
+	}
+}
+
 func TestHistoricalDBCacheCloseMidLoad(t *testing.T) {
 	store, versions := newTestStore(t, 2)
 	t.Cleanup(func() { store.Close() })
