@@ -31,8 +31,8 @@ import (
 
 const DefaultChunkSize = 1000000
 
-// defaultVersionDBChunkSize bounds dump-versiondb's memory to the writes of this many versions per store.
-const defaultVersionDBChunkSize = 100
+// defaultVersionsPerPass bounds dump-versiondb's memory to the writes of this many versions per store.
+const defaultVersionsPerPass = 100
 
 func DumpChangeSetCmd(opts Options) *cobra.Command {
 	cmd := &cobra.Command{
@@ -499,7 +499,7 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			chunkSize, err := getPositiveIntFlag(cmd, flagChunkSize)
+			versionsPerPass, err := getPositiveIntFlag(cmd, flagVersionsPerPass)
 			if err != nil {
 				return err
 			}
@@ -523,7 +523,7 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			}
 
 			for _, storeKey := range defaultStores {
-				for c := range versions.chunks(chunkSize) {
+				for c := range versions.chunks(versionsPerPass) {
 					if err := dumpVersionDBChunk(out, versionDB, storeKey, c.start, c.end, outDir); err != nil {
 						return err
 					}
@@ -533,7 +533,7 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 		},
 	}
 	addVersionRangeFlags(cmd, dumpStartVersionUsage+", required", dumpEndVersionUsage)
-	cmd.Flags().Int(flagChunkSize, defaultVersionDBChunkSize, "number of versions read in one pass over a store; memory holds their writes")
+	cmd.Flags().Int(flagVersionsPerPass, defaultVersionsPerPass, "number of versions read in one pass over a store; memory holds their writes")
 	// every version in the range gets a file per store, so an implicit start of 0 would scan the whole chain
 	if err := cmd.MarkFlagRequired(flagStartVersion); err != nil {
 		panic(err)

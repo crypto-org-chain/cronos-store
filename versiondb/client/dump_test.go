@@ -327,16 +327,16 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			expErrMsg: errMsgInvalidVersionRange,
 		},
 		{
-			name:        "chunks split the range without changing the output",
+			name:        "passes split the range without changing the output",
 			malleate:    populate,
-			args:        []string{"--" + flagStartVersion, "1", "--" + flagEndVersion, "4", "--" + flagChunkSize, "2"},
+			args:        []string{"--" + flagStartVersion, "1", "--" + flagEndVersion, "4", "--" + flagVersionsPerPass, "2"},
 			expVersions: []int64{1, 2, 3},
 		},
 		{
-			name:      "chunk-size 0 is rejected before opening the db",
+			name:      "versions-per-pass 0 is rejected before opening the db",
 			malleate:  func(string) {},
-			args:      []string{"--" + flagStartVersion, "1", "--" + flagChunkSize, "0"},
-			expErrMsg: errMsgChunkSizeZero,
+			args:      []string{"--" + flagStartVersion, "1", "--" + flagVersionsPerPass, "0"},
+			expErrMsg: "invalid --versions-per-pass: 0, must be at least 1",
 		},
 	}
 

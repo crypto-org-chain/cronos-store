@@ -22,6 +22,7 @@ const (
 	flagSave             = "save"
 	flagNoParseChangeset = "no-parse-changeset"
 	flagChunkSize        = "chunk-size"
+	flagVersionsPerPass  = "versions-per-pass"
 	flagZlibLevel        = "zlib-level"
 	flagSSTFileSize      = "sst-file-size"
 	flagMoveFiles        = "move-files"
