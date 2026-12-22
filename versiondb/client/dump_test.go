@@ -87,6 +87,18 @@ func (s *DumpCmdSuite) TestDumpChangeSetCmd() {
 			expOutput: storeLines,
 		},
 		{
+			name: "chunk size splits the range into block files",
+			args: []string{"--" + flagChunkSize, "2"},
+			expFiles: map[string]map[int64][]*iavl.KVPair{
+				testStoreKey + "/block-1": {
+					1: {{Key: []byte("a"), Value: []byte("a1")}},
+					2: {{Key: []byte("b"), Value: []byte("b2")}},
+				},
+				testStoreKey + "/block-3": {3: {{Key: []byte("a"), Value: []byte("a3")}}},
+			},
+			expOutput: "end version not specified, default to latest version + 1, 4\n" + storeLines,
+		},
+		{
 			name:      "empty range at the tip dumps nothing",
 			args:      []string{"--" + flagStartVersion, "4"},
 			expFiles:  map[string]map[int64][]*iavl.KVPair{},
@@ -179,6 +191,24 @@ func (s *DumpCmdSuite) TestDumpMemiavlChangeSetCmd() {
 			},
 			expOutput: "begin store " + testStoreKey + " from 2 to 3\n" +
 				"begin store " + testOtherStoreKey + " from 2 to 3\n",
+		},
+		{
+			name: "chunk size splits each store's range into block files",
+			args: []string{"--" + flagChunkSize, "2"},
+			expFiles: map[string]map[int64][]*iavl.KVPair{
+				testStoreKey + "/block-1": {
+					1: {{Key: []byte("a"), Value: []byte("a1")}},
+					2: nil,
+				},
+				testStoreKey + "/block-3": {3: {{Key: []byte("a"), Value: []byte("a3")}}},
+				testOtherStoreKey + "/block-2": {
+					2: {{Key: []byte("x"), Value: []byte("x2")}},
+					3: nil,
+				},
+			},
+			expOutput: "end version not specified, default to latest version + 1, 4\n" +
+				"begin store " + testStoreKey + " from 1 to 4\n" +
+				"begin store " + testOtherStoreKey + " from 2 to 4\n",
 		},
 		{
 			name: "stores missing from the range or the db are skipped",

@@ -226,7 +226,7 @@ func (s Store) ReverseIteratorAtVersion(storeKey string, start, end []byte, vers
 }
 
 // An internal key ends with an 8-byte trailer after the timestamp: the sequence number, with the entry type in its low byte.
-// The store writes only Put and DeleteCFWithTS, so other types are reported as errors.
+// versiondb writes only put and delete-with-timestamp entries, so other types are reported as errors.
 const (
 	internalKeyTrailerSize = 8
 
