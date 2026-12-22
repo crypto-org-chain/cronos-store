@@ -356,7 +356,6 @@ func (s *DumpCmdSuite) execute(cmd *cobra.Command, home string, args []string) (
 	return out.String(), err
 }
 
-// readDumps maps each changeset file under dir, by relative path, to its pairs by version.
 func (s *DumpCmdSuite) readDumps(dir string) map[string]map[int64][]*iavl.KVPair {
 	dumps := make(map[string]map[int64][]*iavl.KVPair)
 	s.Require().NoError(filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
