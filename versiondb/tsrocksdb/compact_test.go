@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/linxGnu/grocksdb"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/cosmos/cosmos-sdk/store/v2/types"
@@ -47,7 +46,7 @@ func (s *CompactSuite) writeHistory(dir string) {
 	var ts [TimestampSize]byte
 	for start := 0; start < historyKeys; start += historyKeys / 3 {
 		sstPath := filepath.Join(s.T().TempDir(), fmt.Sprintf("history-%d.sst", start))
-		w := grocksdb.NewSSTFileWriter(grocksdb.NewDefaultEnvOptions(), NewVersionDBOpts(true))
+		w := newTestSSTWriter(s.T())
 		s.Require().NoError(w.Open(sstPath))
 		for i := start; i < min(start+historyKeys/3, historyKeys); i++ {
 			key := prependStoreKey(testStoreKey, historyKey(i))
@@ -62,14 +61,13 @@ func (s *CompactSuite) writeHistory(dir string) {
 			}
 		}
 		s.Require().NoError(w.Finish())
-		w.Destroy()
 		sstPaths = append(sstPaths, sstPath)
 	}
 
 	store, err := NewStore(dir)
 	s.Require().NoError(err)
 	defer store.Close()
-	s.Require().NoError(store.db.IngestExternalFileCF(store.cfHandle, sstPaths, grocksdb.NewDefaultIngestExternalFileOptions()))
+	s.Require().NoError(store.IngestExternalFile(sstPaths, false))
 	var changeSet []*types.StoreKVPair
 	for i := 0; i < historyKeys; i++ {
 		if !rewrittenLater(i) {
@@ -82,10 +80,10 @@ func (s *CompactSuite) writeHistory(dir string) {
 }
 
 func (s *CompactSuite) liveSSTFiles(dir string) map[string]struct{} {
-	db, cfHandle, err := OpenVersionDBForReadOnly(dir, false)
+	store, err := NewReadOnlyStore(dir, false)
 	s.Require().NoError(err)
-	defer NewStoreWithDB(db, cfHandle).Close()
-	return liveSSTFiles(db)
+	defer store.Close()
+	return liveSSTFiles(store.db)
 }
 
 // rewrittenLater reports whether key i is in the middle range that writeHistory writes again after ingesting.

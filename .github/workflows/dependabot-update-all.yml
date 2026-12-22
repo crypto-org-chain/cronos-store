@@ -1,56 +1,115 @@
-name: Dependabot Update All Go Modules
-on: pull_request
+name: Dependabot
+# Setup: APP_ID and APP_PRIVATE_KEY (an App with contents write) as Dependabot secrets.
+# No `reopened`: Dependabot reopening a PR runs on a branch tip it did not push.
+on:
+  pull_request:
+    types: [opened, synchronize]
 
+# Writes use the GitHub App token below, so GITHUB_TOKEN stays read-only.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
-env:
-  PR_TITLE: ${{ github.event.pull_request.title }}
+# The default shell has no pipefail, which would let a failed command in a pipeline pass.
+defaults:
+  run:
+    shell: bash
 
 jobs:
+  # Go branches only: a pull_request run uses the PR's own workflow file, so a bumped action pin would hold the key.
+  # Only Dependabot-triggered runs get Dependabot secrets; retry with @dependabot recreate, not a re-run.
   update-all:
     runs-on: ubuntu-latest
-    if: ${{ github.actor == 'dependabot[bot]' }}
+    if: >
+      github.actor == 'dependabot[bot]' &&
+      github.triggering_actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'master' &&
+      startsWith(github.event.pull_request.head.ref, 'dependabot/go_modules/')
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
+      - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        id: meta
+      # master's go.mod files, not the PR's, so the commit holds only what this job builds.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26"
+          check-latest: true
+          # A cache saved by another run on this PR could feed the go.sum the App commits.
+          cache: false
+      # Name and version from Dependabot's signed commit, not the PR title a writer can edit; directory from
+      # the branch name. Tidy brings the other modules up to the new minimums (store and versiondb replace memiavl).
+      - name: Update the module and tidy all modules
+        env:
+          NAME: ${{ steps.meta.outputs.dependency-names }}
+          VERSION: ${{ steps.meta.outputs.new-version }}
+          DIRECTORY: ${{ steps.meta.outputs.directory }}
+        run: |
+          if ! [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9./_~-]*$ && "$VERSION" =~ ^v?[0-9A-Za-z.+-]+$ &&
+            "$DIRECTORY" =~ ^/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ && -f ".$DIRECTORY/go.mod" ]]; then
+            echo "unexpected dependency '$NAME', version '$VERSION' or directory '$DIRECTORY'" >&2
+            exit 1
+          fi
+          (cd ".$DIRECTORY" && go get "$NAME@v${VERSION#v}")
+          git ls-files -z -- ':(glob)**/go.mod' > "$RUNNER_TEMP/go-mods"
+          while IFS= read -r -d '' f; do
+            (cd "$(dirname "$f")" && go mod tidy)
+          done < "$RUNNER_TEMP/go-mods"
       - name: Generate Token
-        uses: actions/create-github-app-token@df432ceedc7162793a195dd1713ff69aefc7379e # v1
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: app-token
         with:
           app-id: "${{ secrets.APP_ID }}"
           private-key: "${{ secrets.APP_PRIVATE_KEY }}"
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
-          ref: ${{ github.event.pull_request.head.ref }}
-          token: "${{ steps.app-token.outputs.token }}"
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.11"
-          check-latest: true
-      - name: Extract updated dependency
-        id: deps
-        run: |
-          set -euo pipefail
-          # Example title:
-          # "build(deps): Bump github.com/cosmos/cosmos-sdk from v0.46.0 to v0.47.0-rc1"
-          
-          dep_name=$(grep -oE 'github.com/[^ ]+' <<<"$PR_TITLE" || true)
-          dep_version=$(grep -oE 'to v?([0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?)' <<<"$PR_TITLE" | awk '{print $2}' || true)
-          
-          if [[ -z "$dep_name" || -z "$dep_version" ]]; then
-             echo "❌ Unable to parse dependency from PR title: $PR_TITLE" >&2
-             exit 1
-          fi
-          
-          echo "name=$dep_name" >> "$GITHUB_OUTPUT"
-          echo "version=${dep_version#v}" >> "$GITHUB_OUTPUT"
-      - name: Update all Go modules
-        run: |
-          ./scripts/go-update-dep-all.sh ${{ format('{0}@v{1}', steps.deps.outputs.name, steps.deps.outputs.version) }}
-          ./scripts/go-mod-tidy-all.sh
+          permission-contents: write
+      # An API commit is signed by GitHub, as branch rules may require; it fails if anyone pushed after Dependabot.
+      # [dependabot skip] lets Dependabot force-push over this commit, so it keeps rebasing the PR.
       - name: Commit changes
-        uses: EndBug/add-and-commit@v9
-        with:
-          default_author: user_info
-          message: "${{ github.event.pull_request.title }} for all modules"
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git add -A
+          git fetch --no-tags --depth=1 origin "$HEAD_SHA"
+          tmp=$(mktemp -d)
+          : > "$tmp/additions.jsonl"
+          : > "$tmp/deletions.jsonl"
+          # Of the files changed here, only those whose content differs from the PR head.
+          git diff --cached --name-only -z --no-renames |
+            xargs -0 -r git diff --cached --name-status -z --no-renames "$HEAD_SHA" -- |
+            while IFS= read -r -d '' status && IFS= read -r -d '' f; do
+              if [ "$status" = D ]; then
+                jq -nc --arg path "$f" '{path: $path}' >> "$tmp/deletions.jsonl"
+                continue
+              fi
+              base64 < "$f" | tr -d '\n' > "$tmp/content"
+              jq -nc --arg path "$f" --rawfile contents "$tmp/content" '{path: $path, contents: $contents}' >> "$tmp/additions.jsonl"
+            done
+          if [ ! -s "$tmp/additions.jsonl" ] && [ ! -s "$tmp/deletions.jsonl" ]; then
+            echo "PR head already matches the update"
+            exit 0
+          fi
+          jq -n \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg branch "$GITHUB_HEAD_REF" \
+            --arg head "$HEAD_SHA" \
+            --arg msg "$PR_TITLE for all modules [dependabot skip]" \
+            --slurpfile additions "$tmp/additions.jsonl" \
+            --slurpfile deletions "$tmp/deletions.jsonl" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid url } } }",
+              variables: { input: {
+                branch: { repositoryNameWithOwner: $repo, branchName: $branch },
+                expectedHeadOid: $head,
+                message: { headline: $msg },
+                fileChanges: { additions: $additions, deletions: $deletions }
+              } }
+            }' > "$tmp/request.json"
+          gh api graphql --input "$tmp/request.json" --jq '.data.createCommitOnBranch.commit.url'
