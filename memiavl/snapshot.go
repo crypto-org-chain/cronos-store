@@ -2,6 +2,7 @@ package memiavl
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync/atomic"
 )
 
@@ -300,6 +302,13 @@ func (snapshot *Snapshot) LeafKeyValue(index uint32) ([]byte, []byte) {
 	length = uint64(binary.LittleEndian.Uint32(snapshot.kvs[offset:]))
 	offset += 4
 	return key, snapshot.kvs[offset : offset+length]
+}
+
+// searchLeaf returns the first leaf index in [low, high) whose key is >= key, or high if none is.
+func (snapshot *Snapshot) searchLeaf(low, high uint32, key []byte) uint32 {
+	return low + uint32(sort.Search(int(high-low), func(i int) bool {
+		return bytes.Compare(snapshot.LeafKey(low+uint32(i)), key) >= 0
+	}))
 }
 
 // Export exports the nodes from snapshot file sequentially, more efficient than a post-order traversal.
