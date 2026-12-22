@@ -106,6 +106,23 @@ func BenchmarkHistoricalQuery(b *testing.B) {
 			}
 		}
 	})
+
+	b.Run("cache_multistore", func(b *testing.B) {
+		key := store.keysByName[testStoreName]
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			cms, err := store.CacheMultiStoreWithVersion(target)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if cms.GetKVStore(key).Get(pointKey) == nil {
+				b.Fatal("missing value")
+			}
+			if err := cms.(io.Closer).Close(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 // the cold cost the LRU amortizes, for scale against BenchmarkHistoricalQuery
