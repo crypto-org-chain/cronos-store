@@ -11,7 +11,7 @@ require (
 	github.com/cosmos/cosmos-sdk v0.55.1
 	github.com/cosmos/cosmos-sdk/store/v2 v2.0.0
 	github.com/cosmos/gogoproto v1.7.2
-	github.com/cosmos/iavl v1.2.9
+	github.com/cosmos/iavl v1.3.6
 	github.com/crypto-org-chain/cronos-store/memiavl v0.0.3
 	github.com/golang/snappy v1.0.0
 	github.com/linxGnu/grocksdb v1.11.1
