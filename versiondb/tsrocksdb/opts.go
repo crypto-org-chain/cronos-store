@@ -19,7 +19,7 @@ const (
 func NewVersionDBOpts(sstFileWriter bool) *grocksdb.Options {
 	opts := grocksdb.NewDefaultOptions()
 	opts.SetCreateIfMissing(true)
-	opts.SetComparator(CreateTSComparator())
+	opts.SetNativeComparator(newNativeTSComparator())
 	opts.IncreaseParallelism(runtime.NumCPU())
 	opts.OptimizeLevelStyleCompaction(512 * 1024 * 1024)
 	opts.SetTargetFileSizeMultiplier(2)
