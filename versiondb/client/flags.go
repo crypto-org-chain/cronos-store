@@ -54,7 +54,7 @@ type versionRange struct {
 	start, end int64
 }
 
-// chunks yields consecutive ranges of at most size versions over a closed range; start+size may overflow, so it is never computed.
+// chunks yields consecutive ranges of at most size versions; r.end must be resolved, and start+size may overflow, so it is never computed.
 func (r versionRange) chunks(size int) iter.Seq[versionRange] {
 	if size < 1 {
 		panic(fmt.Sprintf("chunk size must be at least 1, got %d", size))

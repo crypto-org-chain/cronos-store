@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"math"
-	"slices"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -130,6 +129,7 @@ func (s *VersionRangeSuite) TestChunks() {
 		name      string
 		versions  versionRange
 		size      int
+		stopAfter int
 		expChunks []versionRange
 		expPanic  bool
 	}{
@@ -139,7 +139,9 @@ func (s *VersionRangeSuite) TestChunks() {
 		{name: "size beyond the range", versions: versionRange{start: 4, end: 6}, size: 10, expChunks: []versionRange{{4, 6}}},
 		{name: "huge size does not overflow", versions: versionRange{start: 1 << 62, end: 1<<62 + 3}, size: math.MaxInt, expChunks: []versionRange{{1 << 62, 1<<62 + 3}}},
 		{name: "empty range", versions: versionRange{start: 3, end: 3}, size: 2},
+		{name: "breaking out of the loop stops the chunks", versions: versionRange{start: 1, end: 6}, size: 2, stopAfter: 1, expChunks: []versionRange{{1, 3}}},
 		{name: "zero size panics", versions: versionRange{start: 1, end: 3}, size: 0, expPanic: true},
+		{name: "negative size panics", versions: versionRange{start: 1, end: 3}, size: -1, expPanic: true},
 	}
 
 	for _, tc := range testCases {
@@ -148,7 +150,14 @@ func (s *VersionRangeSuite) TestChunks() {
 				s.Require().Panics(func() { tc.versions.chunks(tc.size) })
 				return
 			}
-			s.Require().Equal(tc.expChunks, slices.Collect(tc.versions.chunks(tc.size)))
+			var got []versionRange
+			for c := range tc.versions.chunks(tc.size) {
+				got = append(got, c)
+				if len(got) == tc.stopAfter {
+					break
+				}
+			}
+			s.Require().Equal(tc.expChunks, got)
 		})
 	}
 }
