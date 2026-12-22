@@ -48,7 +48,7 @@ type historicalDBCache struct {
 	closed  bool
 	loadSem chan struct{} // bounds concurrent slow-path loads to maxSize
 	logger  log.Logger
-	closeDB func(*memiavl.DB) error
+	closeDB func(*memiavl.DB) error // replaced in tests to check closes happen outside c.mu
 }
 
 // historicalDBLoad is an in-flight load that concurrent misses for the same
@@ -78,7 +78,7 @@ func newHistoricalDBCache(maxSize int, logger log.Logger) *historicalDBCache {
 	}
 }
 
-// closeLogged logs instead of returning: these closes are cache housekeeping, not the outcome of the call that triggers them.
+// closeLogged logs instead of returning: a housekeeping close is not the outcome of the call that triggers it.
 func (c *historicalDBCache) closeLogged(db *memiavl.DB) {
 	if err := c.closeDB(db); err != nil {
 		c.logger.Error("failed to close historical DB", "err", err)
@@ -130,7 +130,7 @@ func (c *historicalDBCache) borrow(version int64, load func() (*memiavl.DB, erro
 // fill loads outside c.mu so slow I/O doesn't block other borrowers, and
 // publishes the result to every waiter even if load panics.
 func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load func() (*memiavl.DB, error)) {
-	var db, evicted *memiavl.DB
+	var db, unborrowed *memiavl.DB
 	call.err = errHistoricalDBLoadAborted // kept if load panics
 	defer func() {
 		c.mu.Lock()
@@ -149,16 +149,16 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 			// invalidated mid-load: this DB may map unlinked files, so only its waiters get it.
 			call.entry = &historicalDBEntry{version: version, db: db, refs: refs, evicted: true}
 		default:
-			call.entry, evicted = c.insert(version, db, refs)
+			call.entry, unborrowed = c.insert(version, db, refs)
 		}
 		c.mu.Unlock()
+		close(call.done) // waiters don't wait on the closes below
 		if call.entry == nil && db != nil {
 			c.closeLogged(db)
 		}
-		if evicted != nil {
-			c.closeLogged(evicted)
+		if unborrowed != nil {
+			c.closeLogged(unborrowed)
 		}
-		close(call.done)
 	}()
 
 	// Cap concurrent loads at maxSize so a burst of distinct-version queries
@@ -169,8 +169,7 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 	db, call.err = load()
 }
 
-// insert evicts the LRU entry when full and returns its DB if unborrowed, for the caller to close after unlocking c.mu.
-// A borrowed one closes on its last release. Caller must hold c.mu.
+// insert evicts the LRU entry when full and returns its DB if unborrowed, to close after unlocking c.mu. Caller must hold c.mu.
 func (c *historicalDBCache) insert(version int64, db *memiavl.DB, refs int) (entry *historicalDBEntry, unborrowed *memiavl.DB) {
 	if len(c.entries) >= c.maxSize {
 		oldest := c.entries[len(c.entries)-1]
@@ -240,8 +239,7 @@ func (c *historicalDBCache) evictBelow(earliest int64) {
 
 func evictAll(*historicalDBEntry) bool { return true }
 
-// evictLocked removes the entries drop selects and returns the unborrowed DBs, for the caller to close after unlocking c.mu.
-// Borrowed ones close on their last release.
+// evictLocked removes the entries drop selects and returns the unborrowed DBs, to close after unlocking c.mu.
 func (c *historicalDBCache) evictLocked(drop func(*historicalDBEntry) bool) []*memiavl.DB {
 	var unborrowed []*memiavl.DB
 	kept := c.entries[:0]
@@ -260,6 +258,7 @@ func (c *historicalDBCache) evictLocked(drop func(*historicalDBEntry) bool) []*m
 	return unborrowed
 }
 
+// closeAll closes every DB even if one fails, so an error doesn't leak the rest.
 func (c *historicalDBCache) closeAll(dbs []*memiavl.DB) error {
 	var errs []error
 	for _, db := range dbs {
