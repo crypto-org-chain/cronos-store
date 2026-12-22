@@ -38,13 +38,17 @@ func checkStoreName(name string) error {
 	return nil
 }
 
-// GetStoresOrDefault treats a blank --stores like an unset one.
+// GetStoresOrDefault treats a blank --stores like an unset one, and returns errNoStores if the defaults are empty too.
 func GetStoresOrDefault(cmd *cobra.Command, defaultStores []string) ([]string, error) {
 	flagValue, err := cmd.Flags().GetString(flagStores)
 	if err != nil {
 		return nil, err
 	}
-	if stores := strings.Fields(flagValue); len(stores) > 0 {
+	return orDefaultStores(strings.Fields(flagValue), defaultStores)
+}
+
+func orDefaultStores(stores, defaultStores []string) ([]string, error) {
+	if len(stores) > 0 {
 		return stores, nil
 	}
 	if len(defaultStores) == 0 {

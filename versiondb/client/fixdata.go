@@ -32,11 +32,9 @@ func FixDataCmd(defaultStores []string) *cobra.Command {
 					return fmt.Errorf("--%s: %w", FlagStore, err)
 				}
 			}
-			if len(stores) == 0 {
-				stores = defaultStores
-			}
-			if len(stores) == 0 {
-				return errNoStores
+			stores, err = orDefaultStores(stores, defaultStores)
+			if err != nil {
+				return err
 			}
 
 			var versionDB tsrocksdb.Store
