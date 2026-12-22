@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- [#166](https://github.com/crypto-org-chain/cronos-store/pull/166) perf(versiondb): cut allocations and cgo calls on tsrocksdb reads and writes
 - [#163](https://github.com/crypto-org-chain/cronos-store/pull/163) perf(versiondb): use a native timestamp comparator
 - [#165](https://github.com/crypto-org-chain/cronos-store/pull/165) build(deps): bump grocksdb to v1.11.1 and RocksDB to v11.1.2 (requires RocksDB >= 11.1)
 - [#168](https://github.com/crypto-org-chain/cronos-store/pull/168) perf(memiavl): walk persisted leaves by index in the iterator
