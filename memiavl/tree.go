@@ -306,8 +306,7 @@ func (t *Tree) Version() int64 {
 	return int64(t.version)
 }
 
-// RootHash updates the hashes and return the current root hash,
-// it clones the persisted node's bytes, so the returned bytes is safe to retain.
+// RootHash updates the hashes and returns a copy of the root hash that later mutations do not change.
 func (t *Tree) RootHash() []byte {
 	if t.root == nil {
 		return emptyHash
@@ -328,7 +327,7 @@ func (t *Tree) GetWithIndex(key []byte) (int64, []byte) {
 }
 
 func (t *Tree) GetByIndex(index int64) ([]byte, []byte) {
-	if index > math.MaxUint32 {
+	if index < 0 || index > math.MaxUint32 {
 		return nil, nil
 	}
 	if t.root == nil {

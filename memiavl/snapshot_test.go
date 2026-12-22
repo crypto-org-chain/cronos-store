@@ -66,11 +66,7 @@ func TestSnapshotExport(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	snapshotDir := t.TempDir()
-	require.NoError(t, tree.WriteSnapshot(snapshotDir))
-
-	snapshot, err := OpenSnapshot(snapshotDir)
-	require.NoError(t, err)
+	snapshot := openTestSnapshot(t, tree)
 
 	var nodes []*ExportNode
 	exporter := snapshot.Export()
@@ -95,10 +91,7 @@ func TestSnapshotImportExport(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	snapshotDir := t.TempDir()
-	require.NoError(t, tree.WriteSnapshot(snapshotDir))
-	snapshot, err := OpenSnapshot(snapshotDir)
-	require.NoError(t, err)
+	snapshot := openTestSnapshot(t, tree)
 
 	ch := make(chan *ExportNode)
 
@@ -117,7 +110,7 @@ func TestSnapshotImportExport(t *testing.T) {
 	}()
 
 	snapshotDir2 := t.TempDir()
-	err = doImport(snapshotDir2, tree.Version(), ch)
+	err := doImport(snapshotDir2, tree.Version(), ch)
 	require.NoError(t, err)
 
 	snapshot2, err := OpenSnapshot(snapshotDir2)
@@ -192,4 +185,13 @@ func testSnapshotRoundTrip(t *testing.T, db *DB) {
 	// the imported db function normally
 	_, err = db2.Commit()
 	require.NoError(t, err)
+}
+
+func openTestSnapshot(tb testing.TB, tree *Tree) *Snapshot {
+	tb.Helper()
+	dir := tb.TempDir()
+	require.NoError(tb, tree.WriteSnapshot(dir))
+	snapshot, err := OpenSnapshot(dir)
+	require.NoError(tb, err)
+	return snapshot
 }

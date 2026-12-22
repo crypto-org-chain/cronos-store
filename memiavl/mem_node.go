@@ -6,16 +6,18 @@ import (
 	"io"
 )
 
+// MemNode keeps its hash inline and fills the 128-byte size class on 64-bit platforms.
 type MemNode struct {
 	height  uint8
-	size    int64
+	hashed  bool
 	version uint32
+	size    int64
 	key     []byte
 	value   []byte
 	left    Node
 	right   Node
 
-	hash []byte
+	hash [SizeHash]byte
 }
 
 var _ Node = (*MemNode)(nil)
@@ -66,25 +68,24 @@ func (node *MemNode) Mutate(version, cowVersion uint32) *MemNode {
 		n = &cloned
 	}
 	n.version = version
-	n.hash = nil
+	n.hashed = false
 	return n
 }
 
+// SafeHash copies the hash because the next Hash after Mutate overwrites the bytes Hash returned.
 func (node *MemNode) SafeHash() []byte {
-	return node.Hash()
+	return bytes.Clone(node.Hash())
 }
 
-// Hash Computes the hash of the node without computing its descendants. Must be
-// called on nodes which have descendant node hashes already computed.
 func (node *MemNode) Hash() []byte {
 	if node == nil {
 		return nil
 	}
-	if node.hash != nil {
-		return node.hash
+	if !node.hashed {
+		hashNodeInto(node, &node.hash)
+		node.hashed = true
 	}
-	node.hash = HashNode(node)
-	return node.hash
+	return node.hash[:]
 }
 
 func (node *MemNode) updateHeightSize() {
@@ -198,8 +199,7 @@ func (node *MemNode) GetByIndex(index uint32) ([]byte, []byte) {
 	return right.GetByIndex(index - leftSize)
 }
 
-// EncodeBytes writes a varint length-prefixed byte slice to the writer,
-// it's used for hash computation, must be compactible with the official IAVL implementation.
+// EncodeBytes writes a varint length-prefixed byte slice, matching the official IAVL encoding.
 func EncodeBytes(w io.Writer, bz []byte) error {
 	var buf [binary.MaxVarintLen64]byte
 	n := binary.PutUvarint(buf[:], uint64(len(bz)))
