@@ -84,11 +84,10 @@ func OpenVersionDBForReadOnly(dir string, errorIfWalFileExists bool) (*grocksdb.
 // but it also trim the versions newer than target one, can be used for rollback.
 // The options the db is opened with stay allocated for the life of the process; no Store variant frees them.
 func OpenVersionDBAndTrimHistory(dir string, version int64) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
-	var ts [TimestampSize]byte
-	binary.LittleEndian.PutUint64(ts[:], uint64(version))
+	ts := encodeTS(uint64(version))
 
 	s, err := openStore(dir, newDefaultDBOpts(), func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
-		return grocksdb.OpenDbAndTrimHistory(opts, dir, cfNames, cfOpts, ts[:])
+		return grocksdb.OpenDbAndTrimHistory(opts, dir, cfNames, cfOpts, ts)
 	})
 	return s.db, s.cfHandle, err
 }
@@ -126,27 +125,25 @@ func (s *Store) SetSkipVersionZero(skip bool) {
 }
 
 func (s Store) SetLatestVersion(version int64) error {
-	var ts [TimestampSize]byte
-	binary.LittleEndian.PutUint64(ts[:], uint64(version))
-	return s.db.Put(defaultWriteOpts, []byte(latestVersionKey), ts[:])
+	ts := encodeTS(uint64(version))
+	return s.db.Put(defaultWriteOpts, []byte(latestVersionKey), ts)
 }
 
 // PutAtVersion implements VersionStore interface
 func (s Store) PutAtVersion(version int64, changeSet []*types.StoreKVPair) error {
-	var ts [TimestampSize]byte
-	binary.LittleEndian.PutUint64(ts[:], uint64(version))
+	ts := encodeTS(uint64(version))
 
 	batch := grocksdb.NewWriteBatch()
 	defer batch.Destroy()
-	batch.Put([]byte(latestVersionKey), ts[:])
+	batch.Put([]byte(latestVersionKey), ts)
 
 	var key []byte
 	for _, pair := range changeSet {
 		key = appendStoreKey(key[:0], pair.StoreKey, pair.Key)
 		if pair.Delete {
-			batch.DeleteCFWithTS(s.cfHandle, key, ts[:])
+			batch.DeleteCFWithTS(s.cfHandle, key, ts)
 		} else {
-			batch.PutCFWithTS(s.cfHandle, key, ts[:], pair.Value)
+			batch.PutCFWithTS(s.cfHandle, key, ts, pair.Value)
 		}
 	}
 
@@ -247,9 +244,7 @@ func (s Store) IterateHistory(storeKey string, startVersion, endVersion int64, f
 	lastVersion := endVersion - 1
 	readOpts := newStoreReadOptions(storeKey, nil, nil, &lastVersion)
 	defer readOpts.Destroy()
-	var startTS [TimestampSize]byte
-	binary.LittleEndian.PutUint64(startTS[:], uint64(startVersion))
-	readOpts.SetIterStartTimestamp(startTS[:])
+	readOpts.SetIterStartTimestamp(encodeTS(uint64(startVersion)))
 
 	it := s.db.NewIteratorCF(readOpts, s.cfHandle)
 	defer it.Close()
@@ -282,8 +277,7 @@ func (s Store) IterateHistory(storeKey string, startVersion, endVersion int64, f
 
 // FeedChangeSet is used to migrate legacy change sets into versiondb
 func (s Store) FeedChangeSet(version int64, store string, changeSet *iavl.ChangeSet) error {
-	var ts [TimestampSize]byte
-	binary.LittleEndian.PutUint64(ts[:], uint64(version))
+	ts := encodeTS(uint64(version))
 
 	batch := grocksdb.NewWriteBatch()
 	defer batch.Destroy()
@@ -293,9 +287,9 @@ func (s Store) FeedChangeSet(version int64, store string, changeSet *iavl.Change
 		key = appendStoreKey(key[:0], store, pair.Key)
 
 		if pair.Delete {
-			batch.DeleteCFWithTS(s.cfHandle, key, ts[:])
+			batch.DeleteCFWithTS(s.cfHandle, key, ts)
 		} else {
-			batch.PutCFWithTS(s.cfHandle, key, ts[:], pair.Value)
+			batch.PutCFWithTS(s.cfHandle, key, ts, pair.Value)
 		}
 	}
 
@@ -309,8 +303,7 @@ func (s Store) Import(version int64, ch <-chan versiondb.ImportEntry) error {
 	batch := grocksdb.NewWriteBatch()
 	defer batch.Destroy()
 
-	var ts [TimestampSize]byte
-	binary.LittleEndian.PutUint64(ts[:], uint64(version))
+	ts := encodeTS(uint64(version))
 
 	var (
 		counter int
@@ -318,7 +311,7 @@ func (s Store) Import(version int64, ch <-chan versiondb.ImportEntry) error {
 	)
 	for entry := range ch {
 		key = appendStoreKey(key[:0], entry.StoreKey, entry.Key)
-		batch.PutCFWithTS(s.cfHandle, key, ts[:], entry.Value)
+		batch.PutCFWithTS(s.cfHandle, key, ts, entry.Value)
 
 		counter++
 		if counter%ImportCommitBatchSize == 0 {
@@ -471,11 +464,8 @@ func newTSReadOptions(version *int64) *grocksdb.ReadOptions {
 		ver = uint64(*version)
 	}
 
-	var ts [TimestampSize]byte
-	binary.LittleEndian.PutUint64(ts[:], ver)
-
 	readOpts := grocksdb.NewDefaultReadOptions()
-	readOpts.SetTimestamp(ts[:])
+	readOpts.SetTimestamp(encodeTS(ver))
 	return readOpts
 }
 
@@ -493,6 +483,13 @@ func newStoreReadOptions(storeKey string, start, end []byte, version *int64) *gr
 	readOpts.SetIterateLowerBound(lower)
 	readOpts.SetIterateUpperBound(upper)
 	return readOpts
+}
+
+// encodeTS returns version in the 8-byte form used for rocksdb timestamps and the latest version record.
+func encodeTS(version uint64) []byte {
+	ts := make([]byte, TimestampSize)
+	binary.LittleEndian.PutUint64(ts, version)
+	return ts
 }
 
 // prependStoreKey always allocates; use appendStoreKey to reuse a buffer.
