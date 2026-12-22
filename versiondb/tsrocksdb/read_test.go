@@ -1,6 +1,8 @@
 package tsrocksdb
 
 import (
+	"encoding/binary"
+	"errors"
 	"testing"
 
 	"github.com/cosmos/iavl"
@@ -143,6 +145,135 @@ func (s *ReadSuite) TestIteratorResultsOutliveMoves() {
 	s.Require().Equal([][]byte{[]byte("a"), []byte("c"), []byte("c0"), []byte("d")}, keys)
 	s.Require().Equal([][]byte{{11}, {}, {9}, {4}}, values)
 	s.Require().NoError(it.Error())
+}
+
+type historyEntry struct {
+	version int64
+	pair    *iavl.KVPair
+}
+
+func (s *ReadSuite) TestIterateHistory() {
+	write := func(key string, version int64, value []byte) historyEntry {
+		return historyEntry{version, &iavl.KVPair{Key: []byte(key), Value: value}}
+	}
+	remove := func(key string, version int64) historyEntry {
+		return historyEntry{version, &iavl.KVPair{Key: []byte(key), Delete: true}}
+	}
+	errStop := errors.New("stop")
+	testCases := []struct {
+		name                     string
+		malleate                 func()
+		startVersion, endVersion int64
+		skipVersionZero          bool
+		stopAfter                int
+		expected                 []historyEntry
+		expErr                   error
+	}{
+		{
+			name:         "all versions",
+			startVersion: 0, endVersion: 3,
+			expected: []historyEntry{
+				write("a", 2, []byte{11}), write("a", 1, []byte{1}), remove("b", 2), write("b", 1, []byte{2}),
+				write("c", 1, []byte{}), write("c0", 0, []byte{9}), write("d", 1, []byte{4}),
+				remove("e", 2), write("e", 1, []byte{5}), remove("f", 2), write("f", 1, []byte{6}),
+			},
+		},
+		{
+			name:         "versions outside the range are skipped",
+			startVersion: 1, endVersion: 2,
+			expected: []historyEntry{
+				write("a", 1, []byte{1}), write("b", 1, []byte{2}), write("c", 1, []byte{}),
+				write("d", 1, []byte{4}), write("e", 1, []byte{5}), write("f", 1, []byte{6}),
+			},
+		},
+		{
+			name:         "skip version zero",
+			startVersion: 0, endVersion: 2, skipVersionZero: true,
+			expected: []historyEntry{
+				write("a", 1, []byte{1}), write("b", 1, []byte{2}), write("c", 1, []byte{}),
+				write("d", 1, []byte{4}), write("e", 1, []byte{5}), write("f", 1, []byte{6}),
+			},
+		},
+		{
+			name: "a rewrite at the same version replaces the earlier entry",
+			malleate: func() {
+				s.Require().NoError(s.store.PutAtVersion(2, []*types.StoreKVPair{
+					{StoreKey: testStoreKey, Key: []byte("a"), Value: []byte{12}},
+					{StoreKey: testStoreKey, Key: []byte("b"), Value: []byte{22}},
+					{StoreKey: testStoreKey, Key: []byte("d"), Delete: true},
+				}))
+				s.Require().NoError(s.store.PutAtVersion(2, []*types.StoreKVPair{
+					{StoreKey: testStoreKey, Key: []byte("d"), Value: []byte{24}},
+					{StoreKey: testStoreKey, Key: []byte("f"), Value: []byte{26}},
+					{StoreKey: testStoreKey, Key: []byte("f"), Delete: true},
+				}))
+			},
+			startVersion: 2, endVersion: 3,
+			expected: []historyEntry{
+				write("a", 2, []byte{12}), write("b", 2, []byte{22}), write("d", 2, []byte{24}), remove("e", 2), remove("f", 2),
+			},
+		},
+		{
+			name:         "callback error stops the iteration",
+			startVersion: 0, endVersion: 3, stopAfter: 2,
+			expected: []historyEntry{write("a", 2, []byte{11}), write("a", 1, []byte{1})},
+			expErr:   errStop,
+		},
+		{name: "empty range", startVersion: 2, endVersion: 2, expErr: errors.New("invalid version range [2, 2)")},
+		{name: "negative start", startVersion: -1, endVersion: 2, expErr: errors.New("invalid version range [-1, 2)")},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			if tc.malleate != nil {
+				tc.malleate()
+			}
+			s.store.SetSkipVersionZero(tc.skipVersionZero)
+
+			var got []historyEntry
+			err := s.store.IterateHistory(testStoreKey, tc.startVersion, tc.endVersion, func(version int64, pair *iavl.KVPair) error {
+				got = append(got, historyEntry{version, pair})
+				if len(got) == tc.stopAfter {
+					return errStop
+				}
+				return nil
+			})
+			s.Require().Equal(tc.expected, got)
+			if tc.expErr != nil {
+				s.Require().EqualError(err, tc.expErr.Error())
+				return
+			}
+			s.Require().NoError(err)
+			s.Require().Equal(writesByScan(s.T(), s.store, testStoreKey, tc.startVersion, tc.endVersion), writesByVersion(got))
+		})
+	}
+}
+
+// writesByScan finds each version's writes the slow way: a full read at that version, keeping entries written there.
+func writesByScan(tb testing.TB, store Store, storeKey string, startVersion, endVersion int64) map[int64][]*iavl.KVPair {
+	tb.Helper()
+	writes := make(map[int64][]*iavl.KVPair)
+	for version := startVersion; version < endVersion; version++ {
+		it, err := store.IteratorAtVersion(storeKey, nil, nil, &version)
+		require.NoError(tb, err)
+		for ; it.Valid(); it.Next() {
+			if binary.LittleEndian.Uint64(it.Timestamp()) == uint64(version) {
+				writes[version] = append(writes[version], &iavl.KVPair{Key: it.Key(), Value: it.Value()})
+			}
+		}
+		require.NoError(tb, it.Close())
+	}
+	return writes
+}
+
+func writesByVersion(entries []historyEntry) map[int64][]*iavl.KVPair {
+	writes := make(map[int64][]*iavl.KVPair)
+	for _, e := range entries {
+		if !e.pair.Delete {
+			writes[e.version] = append(writes[e.version], e.pair)
+		}
+	}
+	return writes
 }
 
 func (s *ReadSuite) TestFeedChangeSet() {

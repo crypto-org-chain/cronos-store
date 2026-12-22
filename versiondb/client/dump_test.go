@@ -239,7 +239,10 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			{StoreKey: testStoreKey, Key: []byte("b"), Value: []byte("b2")},
 			{StoreKey: testOtherStoreKey, Key: []byte("x"), Value: []byte("x2")},
 		},
-		3: {{StoreKey: testStoreKey, Key: []byte("a"), Value: []byte("a3")}},
+		3: {
+			{StoreKey: testStoreKey, Key: []byte("a"), Value: []byte("a3")},
+			{StoreKey: testStoreKey, Key: []byte("b"), Delete: true},
+		},
 	}
 	populate := func(dir string) {
 		store, err := tsrocksdb.NewStore(dir)

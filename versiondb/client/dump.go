@@ -484,7 +484,7 @@ func getFirstVersion(db dbm.DB, iavlVersion int) (int64, error) {
 	return 0, itr.Error()
 }
 
-// DumpVersionDBChangeSetCmd only dumps write entries; delete entries cannot be retrieved because RocksDB does not support this.
+// DumpVersionDBChangeSetCmd only dumps write entries, not deletes.
 // Note: Do not use for restore
 // it is only used for checking data write errors, such as https://github.com/crypto-org-chain/cronos/issues/1683
 func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
@@ -520,12 +520,23 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			}
 
 			for _, storeKey := range defaultStores {
+				// one pass over the store holds all its writes in the range in memory
+				writes := make(map[int64][]*iavl.KVPair)
+				if err := versionDB.IterateHistory(storeKey, versions.start, versions.end, func(version int64, pair *iavl.KVPair) error {
+					if !pair.Delete {
+						writes[version] = append(writes[version], pair)
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
 				for version := versions.start; version < versions.end; version++ {
 					fmt.Fprintf(out, "begin dumping versiondb changeset %s at version %d\n", storeKey, version)
 					kvsFile := filepath.Join(outDir, fmt.Sprintf("%s-%d", storeKey, version))
-					if err := dumpVersionDBChangeSet(versionDB, storeKey, version, kvsFile); err != nil {
+					if err := writeChangeSetFile(kvsFile, version, writes[version]); err != nil {
 						return err
 					}
+					delete(writes, version)
 					fmt.Fprintf(out, "finish dumping versiondb changeset %s at version %d\n", storeKey, version)
 				}
 			}
@@ -540,33 +551,7 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 	return cmd
 }
 
-// dumpVersionDBChangeSet writes the pairs written exactly at version; older pairs the iterator still sees are skipped.
-func dumpVersionDBChangeSet(versionDB tsrocksdb.Store, storeKey string, version int64, outputFile string) (returnErr error) {
-	it, err := versionDB.IteratorAtVersion(storeKey, nil, nil, &version)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err := it.Close(); returnErr == nil {
-			returnErr = err
-		}
-	}()
-
-	var pairs []*iavl.KVPair
-	for ; it.Valid(); it.Next() {
-		if binary.LittleEndian.Uint64(it.Timestamp()) != uint64(version) {
-			continue
-		}
-		key := make([]byte, len(it.Key()))
-		copy(key, it.Key())
-		value := make([]byte, len(it.Value()))
-		copy(value, it.Value())
-		pairs = append(pairs, &iavl.KVPair{Key: key, Value: value})
-	}
-	if err := it.Error(); err != nil {
-		return err
-	}
-
+func writeChangeSetFile(outputFile string, version int64, pairs []*iavl.KVPair) (returnErr error) {
 	fp, err := createFile(outputFile)
 	if err != nil {
 		return err
