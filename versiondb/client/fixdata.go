@@ -1,6 +1,9 @@
 package client
 
 import (
+	"slices"
+	"strings"
+
 	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
 	"github.com/spf13/cobra"
 )
@@ -25,6 +28,7 @@ func FixDataCmd(defaultStores []string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			stores = slices.DeleteFunc(stores, func(store string) bool { return strings.TrimSpace(store) == "" })
 			if len(stores) == 0 {
 				stores = defaultStores
 			}

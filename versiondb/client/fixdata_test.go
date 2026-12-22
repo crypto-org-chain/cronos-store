@@ -65,6 +65,13 @@ func (s *FixDataCmdSuite) TestFixDataCmd() {
 			stores:    []string{},
 			expErrMsg: errMsgNoStores,
 		},
+		{
+			name:      "blank store name is dropped",
+			malleate:  func(string) {},
+			args:      []string{"--" + FlagStore, " "},
+			stores:    []string{},
+			expErrMsg: errMsgNoStores,
+		},
 	}
 
 	for _, tc := range testCases {

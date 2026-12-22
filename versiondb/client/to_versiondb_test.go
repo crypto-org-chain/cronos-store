@@ -63,3 +63,12 @@ func TestChangeSetToVersionDBCmdErrorReleasesStore(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, reopened.Close())
 }
+
+func TestChangeSetToVersionDBCmdRejectsBlankStore(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "versiondb")
+
+	cmd := ChangeSetToVersionDBCmd()
+	cmd.SetArgs([]string{dbDir, "unused.plain", "--" + flagStore, " "})
+	require.EqualError(t, cmd.Execute(), errMsgNoStores)
+	require.NoDirExists(t, dbDir)
+}

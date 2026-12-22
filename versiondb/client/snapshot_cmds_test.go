@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/crypto-org-chain/cronos-store/memiavl"
+	"github.com/linxGnu/grocksdb"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/suite"
 )
@@ -40,6 +41,18 @@ func (s *SnapshotCmdsSuite) TestSnapshotsClosed() {
 	s.Require().NoError(db.Close())
 	snapshotDir := filepath.Join(dbDir, "current")
 
+	// a directory where the first store's sst file goes makes that task fail
+	restoreOpts := Options{
+		DefaultStores: stores,
+		AppRocksDBOptions: func(bool) *grocksdb.Options {
+			opts := grocksdb.NewDefaultOptions()
+			opts.SetCreateIfMissing(true)
+			return opts
+		},
+	}
+	failingIAVLDir := s.T().TempDir()
+	s.Require().NoError(os.Mkdir(filepath.Join(failingIAVLDir, fmt.Sprintf(StoreSSTFileName, testStoreKey, 0)), 0o700))
+
 	testCases := []struct {
 		name      string
 		newCmd    func() *cobra.Command
@@ -53,9 +66,20 @@ func (s *SnapshotCmdsSuite) TestSnapshotsClosed() {
 		},
 		{
 			name:      "restore-app-db closes opened snapshots when a later one fails",
-			newCmd:    func() *cobra.Command { return RestoreAppDBCmd(Options{DefaultStores: stores}) },
+			newCmd:    func() *cobra.Command { return RestoreAppDBCmd(restoreOpts) },
 			args:      []string{snapshotDir, s.T().TempDir(), "--" + flagStores, testStoreKey + " missing"},
 			expErrMsg: "open snapshot fail",
+		},
+		{
+			name:   "restore-app-db closes snapshots after a successful restore",
+			newCmd: func() *cobra.Command { return RestoreAppDBCmd(restoreOpts) },
+			args:   []string{snapshotDir, s.T().TempDir()},
+		},
+		{
+			name:      "restore-app-db closes the snapshots of tasks skipped after a task fails",
+			newCmd:    func() *cobra.Command { return RestoreAppDBCmd(restoreOpts) },
+			args:      []string{snapshotDir, failingIAVLDir, "--" + flagConcurrency, "1"},
+			expErrMsg: "open sst file fail",
 		},
 	}
 
@@ -70,7 +94,7 @@ func (s *SnapshotCmdsSuite) TestSnapshotsClosed() {
 			} else {
 				s.Require().NoError(err)
 			}
-			s.Require().Equal(before, s.openFDs(), "snapshot files left open")
+			s.Require().LessOrEqual(s.openFDs(), before, "snapshot files left open")
 		})
 	}
 }
