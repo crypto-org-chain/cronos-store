@@ -197,6 +197,7 @@ func (s *ReadSuite) TestIterateHistory() {
 				write("d", 1, []byte{4}), write("e", 1, []byte{5}), write("f", 1, []byte{6}),
 			},
 		},
+		{name: "skip version zero leaves nothing in a version zero range", startVersion: 0, endVersion: 1, skipVersionZero: true},
 		{
 			name: "a rewrite at the same version replaces the earlier entry",
 			malleate: func() {

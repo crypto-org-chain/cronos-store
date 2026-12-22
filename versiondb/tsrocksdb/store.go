@@ -225,7 +225,7 @@ func (s Store) ReverseIteratorAtVersion(storeKey string, start, end []byte, vers
 	return s.iteratorAtVersion(storeKey, start, end, version, true)
 }
 
-// An internal key ends with an 8-byte trailer after the timestamp: the sequence number, with the entry type in its low byte.
+// With iter_start_ts set, iterator keys are internal keys: store prefix | key | timestamp | 8-byte trailer, entry type in its low byte.
 // versiondb writes only put and delete-with-timestamp entries, so other types are reported as errors.
 const (
 	internalKeyTrailerSize = 8
@@ -240,36 +240,30 @@ func (s Store) IterateHistory(storeKey string, startVersion, endVersion int64, f
 	if startVersion < 0 || startVersion >= endVersion {
 		return fmt.Errorf("invalid version range [%d, %d)", startVersion, endVersion)
 	}
+	if s.skipVersionZero {
+		startVersion = max(startVersion, 1)
+	}
 
 	lastVersion := endVersion - 1
-	readOpts := newTSReadOptions(&lastVersion)
+	readOpts := newStoreReadOptions(storeKey, nil, nil, &lastVersion)
 	defer readOpts.Destroy()
 	var startTS [TimestampSize]byte
 	binary.LittleEndian.PutUint64(startTS[:], uint64(startVersion))
 	readOpts.SetIterStartTimestamp(startTS[:])
-	lower := prependStoreKey(storeKey, nil)
-	readOpts.SetIterateLowerBound(lower)
-	readOpts.SetIterateUpperBound(cpIncr(lower))
 
 	it := s.db.NewIteratorCF(readOpts, s.cfHandle)
 	defer it.Close()
 
-	// with iter_start_ts set, keys are internal keys: store prefix | key | ts | trailer
 	// RocksDB returns only the newest rewrite of a key at one version, so no dedupe is needed
-	minLen := len(lower) + TimestampSize + internalKeyTrailerSize
+	prefixLen := storeKeyPrefixLen(storeKey)
+	minLen := prefixLen + TimestampSize + internalKeyTrailerSize
 	for it.SeekToFirst(); it.Valid(); it.Next() {
 		ikey := it.KeySlice().Data()
 		if len(ikey) < minLen {
 			return fmt.Errorf("invalid internal key length: %X, store: %s", ikey, storeKey)
 		}
 		trailerStart := len(ikey) - internalKeyTrailerSize
-		version := binary.LittleEndian.Uint64(ikey[trailerStart-TimestampSize : trailerStart])
-		key := ikey[len(lower) : trailerStart-TimestampSize]
-		if s.skipVersionZero && version == 0 {
-			continue
-		}
-
-		pair := &iavl.KVPair{Key: copyBytes(key)}
+		pair := &iavl.KVPair{Key: copyBytes(ikey[prefixLen : trailerStart-TimestampSize])}
 		switch entryType := ikey[trailerStart]; entryType {
 		case entryTypeValue:
 			pair.Value = copyBytes(it.ValueSlice().Data())
@@ -278,7 +272,8 @@ func (s Store) IterateHistory(storeKey string, startVersion, endVersion int64, f
 		default:
 			return fmt.Errorf("unexpected entry type %#x, key: %X, store: %s", entryType, pair.Key, storeKey)
 		}
-		if err := fn(int64(version), pair); err != nil {
+		version := int64(binary.LittleEndian.Uint64(it.TimestampSlice().Data()))
+		if err := fn(version, pair); err != nil {
 			return err
 		}
 	}
@@ -481,6 +476,22 @@ func newTSReadOptions(version *int64) *grocksdb.ReadOptions {
 
 	readOpts := grocksdb.NewDefaultReadOptions()
 	readOpts.SetTimestamp(ts[:])
+	return readOpts
+}
+
+// newStoreReadOptions bounds iteration to storeKey's [start, end), so rocksdb skips other stores and deleted tails.
+func newStoreReadOptions(storeKey string, start, end []byte, version *int64) *grocksdb.ReadOptions {
+	lower := prependStoreKey(storeKey, start)
+	var upper []byte
+	if end == nil {
+		upper = cpIncr(lower[:storeKeyPrefixLen(storeKey)])
+	} else {
+		upper = prependStoreKey(storeKey, end)
+	}
+
+	readOpts := newTSReadOptions(version)
+	readOpts.SetIterateLowerBound(lower)
+	readOpts.SetIterateUpperBound(upper)
 	return readOpts
 }
 
