@@ -2,12 +2,14 @@ package memiavl
 
 import (
 	"bytes"
+	"fmt"
 	"runtime/debug"
 	"testing"
 	"unsafe"
 
 	dbm "github.com/cosmos/cosmos-db"
 	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/suite"
 )
 
 func TestIterator(t *testing.T) {
@@ -43,18 +45,13 @@ func TestIteratorRange(t *testing.T) {
 }
 
 func TestIteratorZeroCopyDisabledClonesPerPosition(t *testing.T) {
-	tmpDir := t.TempDir()
 	tree := New(0)
 	for _, changes := range ChangeSets[:6] {
 		tree.ApplyChangeSet(changes)
 		_, _, err := tree.SaveVersion(true)
 		require.NoError(t, err)
 	}
-	require.NoError(t, tree.WriteSnapshot(tmpDir))
-
-	snapshot, err := OpenSnapshot(tmpDir)
-	require.NoError(t, err)
-	ptree := NewFromSnapshot(snapshot, false, 0)
+	ptree := NewFromSnapshot(openTestSnapshot(t, tree), false, 0)
 
 	iter := ptree.Iterator(nil, nil, true)
 	require.True(t, iter.Valid())
@@ -100,4 +97,114 @@ func reverse[S ~[]E, E any](s S) S {
 		r[i], r[j] = s[j], s[i]
 	}
 	return r
+}
+
+type IteratorRangeSuite struct {
+	suite.Suite
+	snapshots map[int]*Snapshot
+}
+
+// leaf counts give different persisted subtree shapes, including empty and single-leaf roots.
+var iterTestLeafCounts = []int{0, 1, 2, 3, 7, 100}
+
+func TestIteratorRangeSuite(t *testing.T) {
+	suite.Run(t, new(IteratorRangeSuite))
+}
+
+func (s *IteratorRangeSuite) SetupSuite() {
+	s.snapshots = make(map[int]*Snapshot)
+	for _, leaves := range iterTestLeafCounts {
+		tree := New(0)
+		for i := 0; i < leaves; i++ {
+			tree.set(iterTestKey(2*i), []byte("v"))
+		}
+		_, _, err := tree.SaveVersion(true)
+		s.Require().NoError(err)
+		s.snapshots[leaves] = openTestSnapshot(s.T(), tree)
+	}
+}
+
+func (s *IteratorRangeSuite) TearDownSuite() {
+	for _, snapshot := range s.snapshots {
+		s.Require().NoError(snapshot.Close())
+	}
+}
+
+func iterTestKey(i int) []byte {
+	return []byte(fmt.Sprintf("k%04d", i))
+}
+
+func (s *IteratorRangeSuite) TestMatchesReference() {
+	testCases := []struct {
+		name     string
+		malleate func(tree *Tree)
+	}{
+		{"persisted only", func(*Tree) {}},
+		{"updates", func(tree *Tree) {
+			for i := 0; i < 200; i += 14 {
+				tree.set(iterTestKey(i), []byte("updated"))
+			}
+		}},
+		{"inserts and deletes", func(tree *Tree) {
+			for i := 1; i < 200; i += 10 {
+				tree.set(iterTestKey(i), []byte("inserted"))
+			}
+			for i := 0; i < 200; i += 6 {
+				tree.remove(iterTestKey(i))
+			}
+		}},
+		{"all deleted but one", func(tree *Tree) {
+			for i := 2; i < 200; i += 2 {
+				tree.remove(iterTestKey(i))
+			}
+		}},
+	}
+	bounds := [][]byte{nil, []byte("a"), iterTestKey(0), iterTestKey(1), iterTestKey(50), iterTestKey(51), iterTestKey(198), iterTestKey(199), []byte("z")}
+
+	for _, leaves := range iterTestLeafCounts {
+		for _, tc := range testCases {
+			s.Run(fmt.Sprintf("%d leaves/%s", leaves, tc.name), func() {
+				tree := NewFromSnapshot(s.snapshots[leaves], true, 0)
+				tc.malleate(tree)
+				var all []pair
+				for i := 0; i < 200; i++ {
+					if value := tree.Get(iterTestKey(i)); value != nil {
+						all = append(all, pair{iterTestKey(i), value})
+					}
+				}
+
+				for _, start := range bounds {
+					for _, end := range bounds {
+						expected := []pair{}
+						for _, p := range all {
+							if (start == nil || bytes.Compare(p.key, start) >= 0) && (end == nil || bytes.Compare(p.key, end) < 0) {
+								expected = append(expected, p)
+							}
+						}
+						s.Require().Equal(expected, collectIter(tree.Iterator(start, end, true)), "asc [%s, %s)", start, end)
+						s.Require().Equal(reverse(expected), collectIter(tree.Iterator(start, end, false)), "desc [%s, %s)", start, end)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestNextAfterCloseOnClosedSnapshot(t *testing.T) {
+	tree := New(0)
+	for i := 0; i < 7; i++ {
+		tree.set(iterTestKey(i), []byte("v"))
+	}
+	_, _, err := tree.SaveVersion(true)
+	require.NoError(t, err)
+	snapshot := openTestSnapshot(t, tree)
+
+	iter := NewFromSnapshot(snapshot, true, 0).Iterator(nil, nil, true)
+	iter.Next()
+	require.True(t, iter.Valid())
+	require.NoError(t, iter.Close())
+	require.NoError(t, snapshot.Close())
+
+	require.NotPanics(t, iter.Next)
+	require.False(t, iter.Valid())
 }
