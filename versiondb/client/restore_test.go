@@ -13,8 +13,6 @@ import (
 	"github.com/cosmos/cosmos-sdk/store/v2/snapshots/types"
 )
 
-const testStoreKey = "bank"
-
 // TestReadSnapshotEntriesSkipsInternalNodes is a regression test for the
 // restore-versiondb fix: only IAVL leaf nodes (Height == 0) carry user data,
 // so internal nodes must be dropped.

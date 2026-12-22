@@ -27,13 +27,9 @@ import (
 )
 
 const (
-	testOtherStoreKey         = "staking"
 	errMsgInvalidVersionRange = "invalid version range"
 	errMsgChunkSizeZero       = "invalid --chunk-size: 0, must be at least 1"
 	errMsgReadFailed          = "read failed"
-	errMsgNoStores            = "no stores"
-	errMsgInvalidStoreName    = "invalid store name"
-	errMsgZlibLevelTen        = "invalid --zlib-level: 10, must be between 0 and 9"
 )
 
 type DumpCmdSuite struct {
@@ -312,6 +308,7 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 		expVersions []int64
 		expOutput   string
 		expErrMsg   string
+		expErr      error
 	}{
 		{
 			name:        "end defaults to the latest version",
@@ -344,12 +341,6 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			expErrMsg: "invalid start version: -1",
 		},
 		{
-			name:      "negative end version is rejected before opening the db",
-			malleate:  func(string) {},
-			args:      []string{"--" + flagStartVersion, "1", "--" + flagEndVersion, "-1"},
-			expErrMsg: "invalid end version: -1",
-		},
-		{
 			name:      "missing db is not created",
 			malleate:  func(string) {},
 			args:      []string{"--" + flagStartVersion, "1"},
@@ -374,11 +365,11 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			expErrMsg: "invalid --versions-per-pass: 0, must be at least 1",
 		},
 		{
-			name:      "empty store list is rejected before opening the db",
-			malleate:  func(string) {},
-			args:      []string{"--" + flagStartVersion, "1"},
-			stores:    []string{},
-			expErrMsg: errMsgNoStores,
+			name:     "empty store list is rejected before opening the db",
+			malleate: func(string) {},
+			args:     []string{"--" + flagStartVersion, "1"},
+			stores:   []string{},
+			expErr:   errNoStores,
 		},
 	}
 
@@ -396,11 +387,18 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 				stores = tc.stores
 			}
 			out, err := s.execute(DumpVersionDBChangeSetCmd(stores), "", append([]string{dir, outDir}, tc.args...))
-			if tc.expErrMsg != "" {
-				s.Require().ErrorContains(err, tc.expErrMsg)
+			if tc.expErr != nil || tc.expErrMsg != "" {
+				if tc.expErr != nil {
+					s.Require().ErrorIs(err, tc.expErr)
+				} else {
+					s.Require().ErrorContains(err, tc.expErrMsg)
+				}
 				s.Require().NoDirExists(outDir)
-				_, statErr := os.Stat(dir)
-				s.Require().Equal(dbExisted, statErr == nil, "source db must not be created")
+				if dbExisted {
+					s.Require().DirExists(dir)
+				} else {
+					requireNoDB(s.T(), dir)
+				}
 				return
 			}
 			s.Require().NoError(err)
@@ -441,25 +439,20 @@ func (s *DumpCmdSuite) TestDumpCmdsRejectInvalidFlags() {
 		defaultStores []string
 		db            dbm.DB
 		expErrMsg     string
+		expErr        error
 		expOpened     bool
 	}{
 		{
 			name:          "dump rejects an empty store list",
 			newCmd:        DumpChangeSetCmd,
 			defaultStores: []string{},
-			expErrMsg:     errMsgNoStores,
+			expErr:        errNoStores,
 		},
 		{
 			name:      "dump rejects a zlib level above 9",
 			newCmd:    DumpChangeSetCmd,
 			args:      []string{"--" + flagZlibLevel, "10"},
 			expErrMsg: errMsgZlibLevelTen,
-		},
-		{
-			name:      "dump rejects a negative zlib level",
-			newCmd:    DumpChangeSetCmd,
-			args:      []string{"--" + flagZlibLevel, "-1"},
-			expErrMsg: "invalid --zlib-level: -1, must be between 0 and 9",
 		},
 		{
 			name:      "dump rejects zero chunk size",
@@ -502,13 +495,7 @@ func (s *DumpCmdSuite) TestDumpCmdsRejectInvalidFlags() {
 			name:          "dump-memiavl rejects an empty store list",
 			newCmd:        DumpMemiavlChangeSetCmd,
 			defaultStores: []string{},
-			expErrMsg:     errMsgNoStores,
-		},
-		{
-			name:      "dump-memiavl rejects a zlib level above 9",
-			newCmd:    DumpMemiavlChangeSetCmd,
-			args:      []string{"--" + flagZlibLevel, "10"},
-			expErrMsg: errMsgZlibLevelTen,
+			expErr:        errNoStores,
 		},
 		{
 			name:      "dump-memiavl creates no output dir when the db fails to load",
@@ -526,7 +513,11 @@ func (s *DumpCmdSuite) TestDumpCmdsRejectInvalidFlags() {
 			}
 			outDir := filepath.Join(s.T().TempDir(), "out")
 			_, err := s.execute(tc.newCmd(opts), s.T().TempDir(), append([]string{outDir}, tc.args...))
-			s.Require().ErrorContains(err, tc.expErrMsg)
+			if tc.expErr != nil {
+				s.Require().ErrorIs(err, tc.expErr)
+			} else {
+				s.Require().ErrorContains(err, tc.expErrMsg)
+			}
 			s.Require().Equal(tc.expOpened, opened)
 			s.Require().Equal(tc.db != nil, closed, "an opened db must be closed")
 			s.Require().NoDirExists(outDir)

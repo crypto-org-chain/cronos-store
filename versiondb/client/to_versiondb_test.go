@@ -69,9 +69,10 @@ func TestChangeSetToVersionDBCmdRejectsInvalidStore(t *testing.T) {
 		name      string
 		args      []string
 		expErrMsg string
+		expErr    error
 	}{
 		{name: "missing store", args: nil, expErrMsg: `required flag(s) "store" not set`},
-		{name: "blank store", args: []string{"--" + flagStore, " "}, expErrMsg: errMsgInvalidStoreName},
+		{name: "blank store", args: []string{"--" + flagStore, " "}, expErr: errInvalidStoreName},
 	}
 
 	for _, tc := range testCases {
@@ -80,8 +81,13 @@ func TestChangeSetToVersionDBCmdRejectsInvalidStore(t *testing.T) {
 
 			cmd := ChangeSetToVersionDBCmd()
 			cmd.SetArgs(append([]string{dbDir, "unused.plain"}, tc.args...))
-			require.ErrorContains(t, cmd.Execute(), tc.expErrMsg)
-			require.NoDirExists(t, dbDir)
+			err := cmd.Execute()
+			if tc.expErr != nil {
+				require.ErrorIs(t, err, tc.expErr)
+			} else {
+				require.ErrorContains(t, err, tc.expErrMsg)
+			}
+			requireNoDB(t, dbDir)
 		})
 	}
 }

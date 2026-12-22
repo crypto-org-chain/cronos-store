@@ -221,13 +221,13 @@ func (s *FlagsSuite) TestGetStoresOrDefault() {
 		args          []string
 		defaultStores []string
 		exp           []string
-		expErrMsg     string
+		expErr        error
 	}{
 		{name: "flag overrides defaults", args: []string{"--" + flagStores, testStoreKey + " " + testOtherStoreKey}, defaultStores: []string{"acc"}, exp: []string{testStoreKey, testOtherStoreKey}},
 		{name: "empty flag uses defaults", defaultStores: []string{testOtherStoreKey}, exp: []string{testOtherStoreKey}},
-		{name: "empty flag and no defaults", expErrMsg: errMsgNoStores},
+		{name: "empty flag and no defaults", expErr: errNoStores},
 		{name: "blank flag uses defaults", args: []string{"--" + flagStores, " "}, defaultStores: []string{testOtherStoreKey}, exp: []string{testOtherStoreKey}},
-		{name: "blank flag and no defaults", args: []string{"--" + flagStores, " "}, expErrMsg: errMsgNoStores},
+		{name: "blank flag and no defaults", args: []string{"--" + flagStores, " "}, expErr: errNoStores},
 		{name: "repeated spaces give no blank store", args: []string{"--" + flagStores, " " + testStoreKey + "  " + testOtherStoreKey + " "}, exp: []string{testStoreKey, testOtherStoreKey}},
 	}
 
@@ -238,8 +238,8 @@ func (s *FlagsSuite) TestGetStoresOrDefault() {
 			s.Require().NoError(cmd.ParseFlags(tc.args))
 
 			stores, err := GetStoresOrDefault(cmd, tc.defaultStores)
-			if tc.expErrMsg != "" {
-				s.Require().EqualError(err, tc.expErrMsg)
+			if tc.expErr != nil {
+				s.Require().ErrorIs(err, tc.expErr)
 				return
 			}
 			s.Require().NoError(err)

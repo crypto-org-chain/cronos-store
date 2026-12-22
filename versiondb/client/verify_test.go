@@ -1,12 +1,8 @@
 package client
 
 import (
-	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 
-	"github.com/cosmos/iavl"
 	"github.com/crypto-org-chain/cronos-store/memiavl"
 	"github.com/stretchr/testify/require"
 
@@ -23,24 +19,6 @@ func TestBuildCommitInfoUsesVersionParam(t *testing.T) {
 
 	require.Equal(t, int64(10), ci.Version, "must use the passed version, not storeInfos[0]'s")
 	require.Equal(t, "a", ci.StoreInfos[0].Name, "storeInfos should be sorted by name")
-}
-
-func writeStoreChangeSet(t *testing.T, changeSetDir, store string, versions []int64) {
-	t.Helper()
-
-	storeDir := filepath.Join(changeSetDir, store)
-	require.NoError(t, os.MkdirAll(storeDir, os.ModePerm))
-
-	fp, err := os.Create(filepath.Join(storeDir, fmt.Sprintf("block-%d", versions[0])))
-	require.NoError(t, err)
-	defer fp.Close()
-
-	for _, v := range versions {
-		cs := &iavl.ChangeSet{Pairs: []*iavl.KVPair{
-			{Key: []byte("key"), Value: []byte("value")},
-		}}
-		require.NoError(t, WriteChangeSet(fp, v, cs))
-	}
 }
 
 func TestVerifyOneStoreBumpsVersionOnGaps(t *testing.T) {
