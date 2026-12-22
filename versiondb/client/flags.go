@@ -1,6 +1,7 @@
 package client
 
 import (
+	"compress/zlib"
 	"fmt"
 	"io"
 	"iter"
@@ -72,6 +73,17 @@ func (r versionRange) chunks(size int) iter.Seq[versionRange] {
 			start = end
 		}
 	}
+}
+
+func getZlibLevelFlag(cmd *cobra.Command) (int, error) {
+	v, err := cmd.Flags().GetInt(flagZlibLevel)
+	if err != nil {
+		return 0, err
+	}
+	if v < zlib.NoCompression || v > zlib.BestCompression {
+		return 0, fmt.Errorf("invalid --%s: %d, must be between %d and %d", flagZlibLevel, v, zlib.NoCompression, zlib.BestCompression)
+	}
+	return v, nil
 }
 
 func getPositiveIntFlag(cmd *cobra.Command, name string) (int, error) {

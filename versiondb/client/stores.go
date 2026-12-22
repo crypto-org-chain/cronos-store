@@ -1,6 +1,7 @@
 package client
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -29,6 +30,9 @@ func GetStoresOrDefault(cmd *cobra.Command, defaultStores []string) ([]string, e
 		return nil, err
 	}
 	if len(stores) == 0 {
+		if len(defaultStores) == 0 {
+			return nil, errors.New("no stores")
+		}
 		return defaultStores, nil
 	}
 	return strings.Split(stores, " "), nil

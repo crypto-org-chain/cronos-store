@@ -59,13 +59,8 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
-			db, err := opts.OpenReadOnlyDB(ctx.Viper.GetString(flags.FlagHome), server.GetAppDBBackend(ctx.Viper))
-			if err != nil {
-				return err
-			}
-
 			cacheSize := cast.ToInt(ctx.Viper.Get(server.FlagIAVLCacheSize))
-			zlibLevel, err := cmd.Flags().GetInt(flagZlibLevel)
+			zlibLevel, err := getZlibLevelFlag(cmd)
 			if err != nil {
 				return err
 			}
@@ -77,6 +72,12 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
+
+			db, err := opts.OpenReadOnlyDB(ctx.Viper.GetString(flags.FlagHome), server.GetAppDBBackend(ctx.Viper))
+			if err != nil {
+				return err
+			}
+			defer db.Close()
 
 			out := cmd.OutOrStdout()
 			// no checkNonEmpty: an incremental export at the chain tip is an empty range and must exit 0
@@ -185,16 +186,13 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			zlibLevel, err := cmd.Flags().GetInt(flagZlibLevel)
+			zlibLevel, err := getZlibLevelFlag(cmd)
 			if err != nil {
 				return err
 			}
 			stores, err := GetStoresOrDefault(cmd, opts.DefaultStores)
 			if err != nil {
 				return err
-			}
-			if len(stores) == 0 {
-				return fmt.Errorf("no stores")
 			}
 			chainID, err := cmd.Flags().GetString(flagChainId)
 			if err != nil {

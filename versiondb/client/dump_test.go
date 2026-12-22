@@ -31,6 +31,7 @@ const (
 	errMsgInvalidVersionRange = "invalid version range"
 	errMsgChunkSizeZero       = "invalid --chunk-size: 0, must be at least 1"
 	errMsgReadFailed          = "read failed"
+	errMsgNoStores            = "no stores"
 )
 
 type DumpCmdSuite struct {
@@ -50,12 +51,12 @@ func (s *DumpCmdSuite) TestDumpChangeSetCmd() {
 		_, _, err = tree.SaveVersion()
 		s.Require().NoError(err)
 	}
-	var opened bool
+	var opened, closed bool
 	opts := Options{
 		DefaultStores: []string{testStoreKey, testOtherStoreKey},
 		OpenReadOnlyDB: func(string, dbm.BackendType) (dbm.DB, error) {
 			opened = true
-			return db, nil
+			return closeRecordingDB{DB: db, closed: &closed}, nil
 		},
 	}
 	const storeLines = "begin store " + testStoreKey + "\nbegin store " + testOtherStoreKey + "\nskip empty store\n"
@@ -115,7 +116,7 @@ func (s *DumpCmdSuite) TestDumpChangeSetCmd() {
 		s.Run(tc.name, func() {
 			outDir := filepath.Join(s.T().TempDir(), "out")
 			args := append([]string{outDir, "--" + flagConcurrency, "1", "--" + flagZlibLevel, "0"}, tc.args...)
-			opened = false
+			opened, closed = false, false
 			out, err := s.execute(DumpChangeSetCmd(opts), "", args)
 			if tc.expErrMsg != "" {
 				s.Require().EqualError(err, tc.expErrMsg)
@@ -124,6 +125,7 @@ func (s *DumpCmdSuite) TestDumpChangeSetCmd() {
 				return
 			}
 			s.Require().NoError(err)
+			s.Require().True(closed, "the db must be closed")
 			s.Require().Equal(tc.expFiles, s.readDumps(outDir))
 			s.Require().Equal(tc.expOutput, out)
 		})
@@ -407,28 +409,44 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 
 func (s *DumpCmdSuite) TestDumpCmdsRejectInvalidFlags() {
 	var (
-		opened bool
-		db     dbm.DB
+		opened, closed bool
+		db             dbm.DB
 	)
-	opts := Options{
-		DefaultStores: []string{testStoreKey},
-		OpenReadOnlyDB: func(string, dbm.BackendType) (dbm.DB, error) {
-			opened = true
-			if db == nil {
-				return nil, errors.New("open failed")
-			}
-			return db, nil
-		},
+	openReadOnlyDB := func(string, dbm.BackendType) (dbm.DB, error) {
+		opened = true
+		if db == nil {
+			return nil, errors.New("open failed")
+		}
+		return closeRecordingDB{DB: db, closed: &closed}, nil
 	}
 
 	testCases := []struct {
-		name      string
-		newCmd    func(Options) *cobra.Command
-		args      []string
-		db        dbm.DB
-		expErrMsg string
-		expOpened bool
+		name          string
+		newCmd        func(Options) *cobra.Command
+		args          []string
+		defaultStores []string
+		db            dbm.DB
+		expErrMsg     string
+		expOpened     bool
 	}{
+		{
+			name:          "dump rejects an empty store list",
+			newCmd:        DumpChangeSetCmd,
+			defaultStores: []string{},
+			expErrMsg:     errMsgNoStores,
+		},
+		{
+			name:      "dump rejects a zlib level above 9",
+			newCmd:    DumpChangeSetCmd,
+			args:      []string{"--" + flagZlibLevel, "10"},
+			expErrMsg: "invalid --zlib-level: 10, must be between 0 and 9",
+		},
+		{
+			name:      "dump rejects a negative zlib level",
+			newCmd:    DumpChangeSetCmd,
+			args:      []string{"--" + flagZlibLevel, "-1"},
+			expErrMsg: "invalid --zlib-level: -1, must be between 0 and 9",
+		},
 		{
 			name:      "dump rejects zero chunk size",
 			newCmd:    DumpChangeSetCmd,
@@ -467,6 +485,18 @@ func (s *DumpCmdSuite) TestDumpCmdsRejectInvalidFlags() {
 			expErrMsg: errMsgChunkSizeZero,
 		},
 		{
+			name:          "dump-memiavl rejects an empty store list",
+			newCmd:        DumpMemiavlChangeSetCmd,
+			defaultStores: []string{},
+			expErrMsg:     errMsgNoStores,
+		},
+		{
+			name:      "dump-memiavl rejects a zlib level above 9",
+			newCmd:    DumpMemiavlChangeSetCmd,
+			args:      []string{"--" + flagZlibLevel, "10"},
+			expErrMsg: "invalid --zlib-level: 10, must be between 0 and 9",
+		},
+		{
 			name:      "dump-memiavl creates no output dir when the db fails to load",
 			newCmd:    DumpMemiavlChangeSetCmd,
 			expErrMsg: "memiavl.db",
@@ -475,14 +505,29 @@ func (s *DumpCmdSuite) TestDumpCmdsRejectInvalidFlags() {
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
-			opened, db = false, tc.db
+			opened, closed, db = false, false, tc.db
+			opts := Options{DefaultStores: []string{testStoreKey}, OpenReadOnlyDB: openReadOnlyDB}
+			if tc.defaultStores != nil {
+				opts.DefaultStores = tc.defaultStores
+			}
 			outDir := filepath.Join(s.T().TempDir(), "out")
 			_, err := s.execute(tc.newCmd(opts), s.T().TempDir(), append([]string{outDir}, tc.args...))
 			s.Require().ErrorContains(err, tc.expErrMsg)
 			s.Require().Equal(tc.expOpened, opened)
+			s.Require().Equal(tc.db != nil, closed, "an opened db must be closed")
 			s.Require().NoDirExists(outDir)
 		})
 	}
+}
+
+type closeRecordingDB struct {
+	dbm.DB
+	closed *bool
+}
+
+func (db closeRecordingDB) Close() error {
+	*db.closed = true
+	return db.DB.Close()
 }
 
 type unreadableDB struct{ dbm.DB }
