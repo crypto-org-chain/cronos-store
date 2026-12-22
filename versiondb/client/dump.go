@@ -46,6 +46,14 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			chunkSize, err := getPositiveIntFlag(cmd, flagChunkSize)
+			if err != nil {
+				return err
+			}
+			concurrency, err := getPositiveIntFlag(cmd, flagConcurrency)
+			if err != nil {
+				return err
+			}
 
 			db, err := opts.OpenReadOnlyDB(ctx.Viper.GetString(flags.FlagHome), server.GetAppDBBackend(ctx.Viper))
 			if err != nil {
@@ -53,10 +61,6 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 			}
 
 			cacheSize := cast.ToInt(ctx.Viper.Get(server.FlagIAVLCacheSize))
-			chunkSize, err := cmd.Flags().GetInt(flagChunkSize)
-			if err != nil {
-				return err
-			}
 			zlibLevel, err := cmd.Flags().GetInt(flagZlibLevel)
 			if err != nil {
 				return err
@@ -65,15 +69,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			outDir := args[0]
-			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
-				return err
-			}
 			iavlVersion, err := cmd.Flags().GetInt(flagIAVLVersion)
-			if err != nil {
-				return err
-			}
-			concurrency, err := cmd.Flags().GetInt(flagConcurrency)
 			if err != nil {
 				return err
 			}
@@ -86,6 +82,11 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 				return iavl.NewMutableTree(iavldb.NewWrapper(dbm.NewPrefixDB(db, prefix)), 0, true, log.NewNopLogger()).LoadVersion(0)
 			})
 			if err != nil {
+				return err
+			}
+
+			outDir := args[0]
+			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
 				return err
 			}
 
@@ -174,16 +175,11 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
-			outDir := args[0]
-			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
-				return err
-			}
-
 			versions, err := parseVersionRange(cmd)
 			if err != nil {
 				return err
 			}
-			chunkSize, err := cmd.Flags().GetInt(flagChunkSize)
+			chunkSize, err := getPositiveIntFlag(cmd, flagChunkSize)
 			if err != nil {
 				return err
 			}
@@ -230,6 +226,11 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 
 			storeFirstVersions, err := db.FirstStoreVersions(stores)
 			if err != nil {
+				return err
+			}
+
+			outDir := args[0]
+			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
 				return err
 			}
 

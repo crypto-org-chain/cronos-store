@@ -53,6 +53,17 @@ type versionRange struct {
 	start, end int64
 }
 
+func getPositiveIntFlag(cmd *cobra.Command, name string) (int, error) {
+	v, err := cmd.Flags().GetInt(name)
+	if err != nil {
+		return 0, err
+	}
+	if v < 1 {
+		return 0, fmt.Errorf("invalid --%s: %d, must be at least 1", name, v)
+	}
+	return v, nil
+}
+
 func parseVersionRange(cmd *cobra.Command) (versionRange, error) {
 	start, err := cmd.Flags().GetInt64(flagStartVersion)
 	if err != nil {

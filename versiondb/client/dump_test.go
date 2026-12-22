@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -28,6 +29,7 @@ import (
 const (
 	testOtherStoreKey         = "staking"
 	errMsgInvalidVersionRange = "invalid version range"
+	errMsgReadFailed          = "read failed"
 )
 
 type DumpCmdSuite struct {
@@ -105,6 +107,7 @@ func (s *DumpCmdSuite) TestDumpChangeSetCmd() {
 			if tc.expErrMsg != "" {
 				s.Require().EqualError(err, tc.expErrMsg)
 				s.Require().False(opened, "flags must be validated before the db is opened")
+				s.Require().NoDirExists(outDir)
 				return
 			}
 			s.Require().NoError(err)
@@ -187,9 +190,8 @@ func (s *DumpCmdSuite) TestDumpMemiavlChangeSetCmd() {
 				"skip unknown store unknown\n",
 		},
 		{
-			name:      "empty wal dumps nothing",
+			name:      "empty wal creates no output dir",
 			home:      emptyHome,
-			expFiles:  map[string]map[int64][]*iavl.KVPair{},
 			expOutput: "memiavl wal is empty, nothing to dump\n",
 		},
 		{
@@ -220,6 +222,7 @@ func (s *DumpCmdSuite) TestDumpMemiavlChangeSetCmd() {
 			out, err := s.execute(DumpMemiavlChangeSetCmd(Options{DefaultStores: []string{testStoreKey, testOtherStoreKey}}), caseHome, args)
 			if tc.expErrMsg != "" {
 				s.Require().EqualError(err, tc.expErrMsg)
+				s.Require().NoDirExists(outDir)
 				return
 			}
 			s.Require().NoError(err)
@@ -352,6 +355,100 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 	}
 }
 
+func (s *DumpCmdSuite) TestDumpCmdsRejectInvalidFlags() {
+	var (
+		opened bool
+		db     dbm.DB
+	)
+	opts := Options{
+		DefaultStores: []string{testStoreKey},
+		OpenReadOnlyDB: func(string, dbm.BackendType) (dbm.DB, error) {
+			opened = true
+			if db == nil {
+				return nil, errors.New("open failed")
+			}
+			return db, nil
+		},
+	}
+
+	testCases := []struct {
+		name      string
+		newCmd    func(Options) *cobra.Command
+		args      []string
+		db        dbm.DB
+		expErrMsg string
+		expOpened bool
+	}{
+		{
+			name:      "dump rejects zero chunk size",
+			newCmd:    DumpChangeSetCmd,
+			args:      []string{"--" + flagChunkSize, "0"},
+			expErrMsg: "invalid --chunk-size: 0, must be at least 1",
+		},
+		{
+			name:      "dump rejects zero concurrency",
+			newCmd:    DumpChangeSetCmd,
+			args:      []string{"--" + flagConcurrency, "0"},
+			expErrMsg: "invalid --concurrency: 0, must be at least 1",
+		},
+		{
+			name:      "dump rejects negative concurrency",
+			newCmd:    DumpChangeSetCmd,
+			args:      []string{"--" + flagConcurrency, "-1"},
+			expErrMsg: "invalid --concurrency: -1, must be at least 1",
+		},
+		{
+			name:      "dump opens the db once flags are valid",
+			newCmd:    DumpChangeSetCmd,
+			expErrMsg: "open failed",
+			expOpened: true,
+		},
+		{
+			name:      "dump creates no output dir when resolving the range fails",
+			newCmd:    DumpChangeSetCmd,
+			db:        unreadableDB{dbm.NewMemDB()},
+			expErrMsg: errMsgReadFailed,
+			expOpened: true,
+		},
+		{
+			name:      "dump-memiavl rejects zero chunk size",
+			newCmd:    DumpMemiavlChangeSetCmd,
+			args:      []string{"--" + flagChunkSize, "0"},
+			expErrMsg: "invalid --chunk-size: 0, must be at least 1",
+		},
+		{
+			name:      "dump-memiavl creates no output dir when the db fails to load",
+			newCmd:    DumpMemiavlChangeSetCmd,
+			expErrMsg: "memiavl.db",
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			opened, db = false, tc.db
+			outDir := filepath.Join(s.T().TempDir(), "out")
+			_, err := s.execute(tc.newCmd(opts), s.T().TempDir(), append([]string{outDir}, tc.args...))
+			s.Require().ErrorContains(err, tc.expErrMsg)
+			s.Require().Equal(tc.expOpened, opened)
+			s.Require().NoDirExists(outDir)
+		})
+	}
+}
+
+type unreadableDB struct{ dbm.DB }
+
+func (unreadableDB) Get([]byte) ([]byte, error) { return nil, errors.New(errMsgReadFailed) }
+
+func (unreadableDB) Has([]byte) (bool, error) { return false, errors.New(errMsgReadFailed) }
+
+func (unreadableDB) Iterator(_, _ []byte) (dbm.Iterator, error) {
+	return nil, errors.New(errMsgReadFailed)
+}
+
+func (unreadableDB) ReverseIterator(_, _ []byte) (dbm.Iterator, error) {
+	return nil, errors.New(errMsgReadFailed)
+}
+
 func (s *DumpCmdSuite) execute(cmd *cobra.Command, home string, args []string) (string, error) {
 	serverCtx := server.NewDefaultContext()
 	serverCtx.Viper.Set(flags.FlagHome, home)
@@ -362,7 +459,11 @@ func (s *DumpCmdSuite) execute(cmd *cobra.Command, home string, args []string) (
 	return out.String(), err
 }
 
+// readDumps returns nil if dir does not exist.
 func (s *DumpCmdSuite) readDumps(dir string) map[string]map[int64][]*iavl.KVPair {
+	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	dumps := make(map[string]map[int64][]*iavl.KVPair)
 	s.Require().NoError(filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
