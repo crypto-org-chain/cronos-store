@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"testing"
 
 	"github.com/crypto-org-chain/cronos-store/memiavl"
@@ -21,6 +22,9 @@ func TestSnapshotCmdsSuite(t *testing.T) {
 }
 
 func (s *SnapshotCmdsSuite) TestSnapshotsClosed() {
+	// a GC cycle would finalize a leaked snapshot's files and hide the leak
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+
 	const chainID = "test_chain"
 	stores := []string{testStoreKey, testOtherStoreKey}
 	dbDir := filepath.Join(s.T().TempDir(), "memiavl.db")
@@ -41,7 +45,7 @@ func (s *SnapshotCmdsSuite) TestSnapshotsClosed() {
 	s.Require().NoError(db.Close())
 	snapshotDir := filepath.Join(dbDir, "current")
 
-	// a directory where the first store's sst file goes makes that task fail
+	// a directory at the first store's sst path fails its task; with --concurrency 1 the pool then skips the second
 	restoreOpts := Options{
 		DefaultStores: stores,
 		AppRocksDBOptions: func(bool) *grocksdb.Options {

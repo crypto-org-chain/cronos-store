@@ -24,7 +24,18 @@ func ListDefaultStoresCmd(stores []string) *cobra.Command {
 	return cmd
 }
 
-var errNoStores = errors.New("no stores")
+var (
+	errNoStores         = errors.New("no stores")
+	errInvalidStoreName = errors.New("invalid store name")
+)
+
+// checkStoreName rejects names that would select the wrong key prefix, such as a blank or space-padded one.
+func checkStoreName(name string) error {
+	if name == "" || strings.TrimSpace(name) != name {
+		return fmt.Errorf("%w: %q", errInvalidStoreName, name)
+	}
+	return nil
+}
 
 // GetStoresOrDefault treats a blank --stores like an unset one.
 func GetStoresOrDefault(cmd *cobra.Command, defaultStores []string) ([]string, error) {

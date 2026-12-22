@@ -66,11 +66,22 @@ func (s *FixDataCmdSuite) TestFixDataCmd() {
 			expErrMsg: errMsgNoStores,
 		},
 		{
-			name:      "blank store name is dropped",
+			name:      "blank store name is rejected instead of falling back to defaults",
 			malleate:  func(string) {},
 			args:      []string{"--" + FlagStore, " "},
-			stores:    []string{},
-			expErrMsg: errMsgNoStores,
+			expErrMsg: errMsgInvalidStoreName,
+		},
+		{
+			name:      "space-padded store name is rejected",
+			malleate:  func(string) {},
+			args:      []string{"--" + FlagStore, " " + testStoreKey},
+			expErrMsg: errMsgInvalidStoreName,
+		},
+		{
+			name:      "blank store name next to a valid one is rejected",
+			malleate:  func(string) {},
+			args:      []string{"--" + FlagStore, testStoreKey, "--" + FlagStore, ""},
+			expErrMsg: errMsgInvalidStoreName,
 		},
 	}
 

@@ -64,11 +64,24 @@ func TestChangeSetToVersionDBCmdErrorReleasesStore(t *testing.T) {
 	require.NoError(t, reopened.Close())
 }
 
-func TestChangeSetToVersionDBCmdRejectsBlankStore(t *testing.T) {
-	dbDir := filepath.Join(t.TempDir(), "versiondb")
+func TestChangeSetToVersionDBCmdRejectsInvalidStore(t *testing.T) {
+	testCases := []struct {
+		name string
+		args []string
+	}{
+		{name: "missing store", args: nil},
+		{name: "blank store", args: []string{"--" + flagStore, " "}},
+		{name: "space-padded store", args: []string{"--" + flagStore, " " + testStoreKey}},
+	}
 
-	cmd := ChangeSetToVersionDBCmd()
-	cmd.SetArgs([]string{dbDir, "unused.plain", "--" + flagStore, " "})
-	require.EqualError(t, cmd.Execute(), errMsgNoStores)
-	require.NoDirExists(t, dbDir)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbDir := filepath.Join(t.TempDir(), "versiondb")
+
+			cmd := ChangeSetToVersionDBCmd()
+			cmd.SetArgs(append([]string{dbDir, "unused.plain"}, tc.args...))
+			require.ErrorContains(t, cmd.Execute(), errMsgInvalidStoreName)
+			require.NoDirExists(t, dbDir)
+		})
+	}
 }

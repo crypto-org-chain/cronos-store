@@ -1,7 +1,7 @@
 package client
 
 import (
-	"strings"
+	"fmt"
 
 	"github.com/cosmos/iavl"
 	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
@@ -18,8 +18,8 @@ func ChangeSetToVersionDBCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if strings.TrimSpace(store) == "" {
-				return errNoStores
+			if err := checkStoreName(store); err != nil {
+				return fmt.Errorf("--%s: %w", flagStore, err)
 			}
 
 			versionDB, err := tsrocksdb.NewStore(args[0])

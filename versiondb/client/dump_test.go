@@ -32,6 +32,7 @@ const (
 	errMsgChunkSizeZero       = "invalid --chunk-size: 0, must be at least 1"
 	errMsgReadFailed          = "read failed"
 	errMsgNoStores            = "no stores"
+	errMsgInvalidStoreName    = "invalid store name"
 	errMsgZlibLevelTen        = "invalid --zlib-level: 10, must be between 0 and 9"
 )
 
