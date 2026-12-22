@@ -286,7 +286,7 @@ func encodeNode(w io.Writer, node memiavl.PersistedNode) error {
 		return err
 	}
 
-	// Unlike writeHashBytes, key is written for inner nodes.
+	// Unlike appendHashPreimage, key is written for inner nodes.
 	if err := memiavl.EncodeBytes(w, node.Key()); err != nil {
 		return err
 	}
