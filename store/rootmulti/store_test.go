@@ -926,6 +926,69 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 	}
 }
 
+func TestHistoricalDBCacheClosesOutsideLock(t *testing.T) {
+	testCases := []struct {
+		name       string
+		run        func(c *historicalDBCache, borrow func(int64) *historicalDBEntry, versions []int64) error
+		wantCloses int
+	}{
+		{"insert evicts an unborrowed DB", func(c *historicalDBCache, borrow func(int64) *historicalDBEntry, versions []int64) error {
+			for _, v := range versions {
+				c.release(borrow(v))
+			}
+			return nil
+		}, 1},
+		{"last release of an evicted DB", func(c *historicalDBCache, borrow func(int64) *historicalDBEntry, versions []int64) error {
+			held := borrow(versions[0])
+			c.release(borrow(versions[1]))
+			c.release(borrow(versions[2]))
+			c.release(held)
+			return nil
+		}, 1},
+		{"close", func(c *historicalDBCache, borrow func(int64) *historicalDBEntry, versions []int64) error {
+			c.release(borrow(versions[0]))
+			c.release(borrow(versions[1]))
+			return c.close()
+		}, 2},
+		{"invalidate", func(c *historicalDBCache, borrow func(int64) *historicalDBEntry, versions []int64) error {
+			c.release(borrow(versions[0]))
+			c.release(borrow(versions[1]))
+			return c.invalidate()
+		}, 2},
+		{"evictBelow", func(c *historicalDBCache, borrow func(int64) *historicalDBEntry, versions []int64) error {
+			c.release(borrow(versions[0]))
+			c.release(borrow(versions[1]))
+			c.evictBelow(versions[1])
+			return nil
+		}, 1},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, versions := newTestStore(t, 3)
+			t.Cleanup(func() { store.Close() })
+			cache := newHistoricalDBCache(2, log.NewNopLogger())
+			closes := 0
+			cache.closeDB = func(db *memiavl.DB) error {
+				require.True(t, cache.mu.TryLock(), "a DB was closed while c.mu was held")
+				cache.mu.Unlock()
+				closes++
+				return db.Close()
+			}
+			borrow := func(v int64) *historicalDBEntry {
+				e, err := cache.borrow(v, func() (*memiavl.DB, error) {
+					return loadAtVersion(store.dir, store.opts, store.chainId, v)
+				})
+				require.NoError(t, err)
+				return e
+			}
+
+			require.NoError(t, tc.run(cache, borrow, versions))
+			require.Equal(t, tc.wantCloses, closes)
+			require.NoError(t, cache.close())
+		})
+	}
+}
+
 func TestHistoricalDBCacheCloseMidLoad(t *testing.T) {
 	store, versions := newTestStore(t, 2)
 	t.Cleanup(func() { store.Close() })
