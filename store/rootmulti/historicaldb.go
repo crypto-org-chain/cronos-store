@@ -27,7 +27,7 @@ type historicalDBCache struct {
 	closed    bool
 	loadSem   chan struct{} // bounds concurrent slow-path loads to maxSize
 	logger    log.Logger
-	releaseDB func(*pinnedDB) error
+	releaseDB func(*pinnedDB) error // replaced in tests to check releases happen outside c.mu
 }
 
 // historicalDBLoad is an in-flight load that concurrent misses for the same
@@ -114,16 +114,11 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 	loadErr := errHistoricalDBLoadAborted
 	call.err = errHistoricalDBLoadAborted
 	defer func() {
-		defer close(call.done)
 		evicted := c.publish(version, call, db, loadErr)
 		if call.db == nil && db != nil {
-			db.releaseLogged(c.logger)
+			evicted = append(evicted, db) // the load's own reference to a DB nobody got
 		}
-		if evicted != nil {
-			if err := c.releaseAll(evicted); err != nil {
-				c.logger.Error("failed to close read-only DB", "err", err)
-			}
-		}
+		c.releaseLogged(evicted...)
 	}()
 
 	// Cap concurrent loads at maxSize so a burst of distinct-version queries
@@ -134,9 +129,10 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 	db, loadErr = load()
 }
 
-// publish sets call's result, and caches db unless the load failed, the cache closed, or the load was invalidated.
-// It returns the DB that caching evicted, if any, for the caller to release after unlocking c.mu.
-func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *pinnedDB, loadErr error) (evicted *pinnedDB) {
+// publish sets call's result, wakes its waiters even on panic, and returns the DBs caching evicted, to release after unlocking c.mu.
+// It caches db unless the load failed, the cache closed, or the load was invalidated.
+func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *pinnedDB, loadErr error) (evicted []*pinnedDB) {
+	defer close(call.done) // after the unlock, so waiters never wait on the releases that follow
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// Removing the load and inserting the entry under one lock means later
@@ -162,11 +158,10 @@ func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *p
 	return evicted
 }
 
-// insert evicts the LRU entry when full and returns its DB, whose cache reference the caller releases after unlocking c.mu.
-// Caller must hold c.mu.
-func (c *historicalDBCache) insert(version int64, db *pinnedDB) (evicted *pinnedDB) {
+// insert evicts the LRU entry when full and returns its DB, to release after unlocking c.mu. Caller must hold c.mu.
+func (c *historicalDBCache) insert(version int64, db *pinnedDB) (evicted []*pinnedDB) {
 	if len(c.entries) >= c.maxSize {
-		evicted = c.entries[len(c.entries)-1].db
+		evicted = []*pinnedDB{c.entries[len(c.entries)-1].db}
 		c.entries = c.entries[:len(c.entries)-1]
 	}
 	c.entries = append([]historicalDBEntry{{version: version, db: db}}, c.entries...)
@@ -197,14 +192,12 @@ func (c *historicalDBCache) evictBelow(earliest int64) {
 	c.mu.Lock()
 	evicted := c.evictLocked(func(e historicalDBEntry) bool { return e.version < earliest })
 	c.mu.Unlock()
-	if err := c.releaseAll(evicted...); err != nil {
-		c.logger.Error("failed to close pruned historical DB", "err", err)
-	}
+	c.releaseLogged(evicted...)
 }
 
 func evictAll(historicalDBEntry) bool { return true }
 
-// evictLocked unlists the entries drop selects and returns their DBs, whose cache references the caller releases after unlocking c.mu.
+// evictLocked unlists the entries drop selects and returns their DBs, to release after unlocking c.mu.
 func (c *historicalDBCache) evictLocked(drop func(historicalDBEntry) bool) []*pinnedDB {
 	var evicted []*pinnedDB
 	kept := c.entries[:0]
@@ -218,6 +211,13 @@ func (c *historicalDBCache) evictLocked(drop func(historicalDBEntry) bool) []*pi
 	clear(c.entries[len(kept):])
 	c.entries = kept
 	return evicted
+}
+
+// releaseLogged is releaseAll for callers that can't act on a close error.
+func (c *historicalDBCache) releaseLogged(evicted ...*pinnedDB) {
+	if err := c.releaseAll(evicted...); err != nil {
+		c.logger.Error("failed to close read-only DB", "err", err)
+	}
 }
 
 // releaseAll drops the cache's references to evicted DBs; a borrowed one closes on its last release.
