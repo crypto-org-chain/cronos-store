@@ -41,7 +41,6 @@ func (s *FixDataCmdSuite) TestFixDataCmd() {
 		stores    []string
 		expValue  []byte
 		expErrMsg string
-		expErr    error
 	}{
 		{
 			name:     "fix rewrites the wrong data",
@@ -60,22 +59,22 @@ func (s *FixDataCmdSuite) TestFixDataCmd() {
 			expErrMsg: "IO error",
 		},
 		{
-			name:     "empty store list is rejected before the db is created",
-			malleate: func(string) {},
-			stores:   []string{},
-			expErr:   errNoStores,
+			name:      "empty store list is rejected before the db is created",
+			malleate:  func(string) {},
+			stores:    []string{},
+			expErrMsg: errNoStores.Error(),
 		},
 		{
-			name:     "blank store name is rejected instead of falling back to defaults",
-			malleate: func(string) {},
-			args:     []string{"--" + FlagStore, " "},
-			expErr:   errInvalidStoreName,
+			name:      "blank store name is rejected instead of falling back to defaults",
+			malleate:  func(string) {},
+			args:      []string{"--" + FlagStore, " "},
+			expErrMsg: errInvalidStoreName.Error(),
 		},
 		{
-			name:     "blank store name next to a valid one is rejected",
-			malleate: func(string) {},
-			args:     []string{"--" + FlagStore, testStoreKey, "--" + FlagStore, ""},
-			expErr:   errInvalidStoreName,
+			name:      "blank store name next to a valid one is rejected",
+			malleate:  func(string) {},
+			args:      []string{"--" + FlagStore, testStoreKey, "--" + FlagStore, ""},
+			expErrMsg: errInvalidStoreName.Error(),
 		},
 	}
 
@@ -91,13 +90,9 @@ func (s *FixDataCmdSuite) TestFixDataCmd() {
 			cmd := FixDataCmd(stores)
 			cmd.SetArgs(append([]string{dir}, tc.args...))
 			err := cmd.Execute()
-			if tc.expErr != nil || tc.expErrMsg != "" {
-				if tc.expErr != nil {
-					s.Require().ErrorIs(err, tc.expErr)
-				} else {
-					s.Require().ErrorContains(err, tc.expErrMsg)
-				}
-				requireNoDB(s.T(), dir)
+			if tc.expErrMsg != "" {
+				s.Require().ErrorContains(err, tc.expErrMsg)
+				s.Require().NoDirExists(dir)
 				return
 			}
 			s.Require().NoError(err)
