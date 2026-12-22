@@ -125,22 +125,22 @@ func (s *VersionRangeSuite) TestCheckNonEmpty() {
 
 func (s *VersionRangeSuite) TestBounds() {
 	testCases := []struct {
-		name      string
-		versions  versionRange
-		version   int64
-		expBefore bool
-		expPast   bool
+		name            string
+		versions        versionRange
+		version         int64
+		expBeforeStart  bool
+		expAtOrAfterEnd bool
 	}{
-		{name: "below start", versions: versionRange{start: 2, end: 4}, version: 1, expBefore: true},
+		{name: "below start", versions: versionRange{start: 2, end: 4}, version: 1, expBeforeStart: true},
 		{name: "start is inclusive", versions: versionRange{start: 2, end: 4}, version: 2},
-		{name: "end is exclusive", versions: versionRange{start: 2, end: 4}, version: 4, expPast: true},
-		{name: "open end is never past", versions: versionRange{start: 2}, version: 1 << 40},
+		{name: "end is exclusive", versions: versionRange{start: 2, end: 4}, version: 4, expAtOrAfterEnd: true},
+		{name: "open end has no end", versions: versionRange{start: 2}, version: 1 << 40},
 	}
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
-			s.Require().Equal(tc.expBefore, tc.versions.before(tc.version))
-			s.Require().Equal(tc.expPast, tc.versions.past(tc.version))
+			s.Require().Equal(tc.expBeforeStart, tc.versions.beforeStart(tc.version))
+			s.Require().Equal(tc.expAtOrAfterEnd, tc.versions.atOrAfterEnd(tc.version))
 		})
 	}
 }

@@ -47,9 +47,13 @@ func (s *DumpCmdSuite) TestDumpChangeSetCmd() {
 		_, _, err = tree.SaveVersion()
 		s.Require().NoError(err)
 	}
+	var opened bool
 	opts := Options{
-		DefaultStores:  []string{testStoreKey, testOtherStoreKey},
-		OpenReadOnlyDB: func(string, dbm.BackendType) (dbm.DB, error) { return db, nil },
+		DefaultStores: []string{testStoreKey, testOtherStoreKey},
+		OpenReadOnlyDB: func(string, dbm.BackendType) (dbm.DB, error) {
+			opened = true
+			return db, nil
+		},
 	}
 	const storeLines = "begin store " + testStoreKey + "\nbegin store " + testOtherStoreKey + "\nskip empty store\n"
 
@@ -96,9 +100,11 @@ func (s *DumpCmdSuite) TestDumpChangeSetCmd() {
 		s.Run(tc.name, func() {
 			outDir := filepath.Join(s.T().TempDir(), "out")
 			args := append([]string{outDir, "--" + flagConcurrency, "1", "--" + flagZlibLevel, "0"}, tc.args...)
+			opened = false
 			out, err := s.execute(DumpChangeSetCmd(opts), "", args)
 			if tc.expErrMsg != "" {
 				s.Require().EqualError(err, tc.expErrMsg)
+				s.Require().False(opened, "flags must be validated before the db is opened")
 				return
 			}
 			s.Require().NoError(err)

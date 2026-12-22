@@ -93,10 +93,10 @@ func (r versionRange) checkNonEmpty() error {
 	return nil
 }
 
-func (r versionRange) before(version int64) bool {
+func (r versionRange) beforeStart(version int64) bool {
 	return version < r.start
 }
 
-func (r versionRange) past(version int64) bool {
+func (r versionRange) atOrAfterEnd(version int64) bool {
 	return r.end > 0 && version >= r.end
 }
