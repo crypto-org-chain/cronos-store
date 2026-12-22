@@ -475,6 +475,10 @@ func TestMemiAVLTreeUpgradeAlignsAppHashAcrossNodes(t *testing.T) {
 // newTestStore creates a rootmulti Store with one IAVL sub-store ("test") mounted,
 // loaded, and committed numVersions times so that historical queries are possible.
 // The store uses SnapshotInterval=1 so every commit creates a snapshot.
+func (rs *Store) loaderAt(version int64) func() (*memiavl.DB, error) {
+	return func() (*memiavl.DB, error) { return loadAtVersion(rs.dir, rs.opts, rs.chainId, version) }
+}
+
 func newTestStore(t *testing.T, numVersions int) (*Store, []int64) {
 	t.Helper()
 
@@ -688,9 +692,7 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 
 	cache := store.historicalDBCache
 	targetVersion := versions[0]
-	loadOK := func() (*memiavl.DB, error) {
-		return loadAtVersion(store.dir, store.opts, store.chainId, targetVersion)
-	}
+	loadOK := store.loaderAt(targetVersion)
 
 	const staleBorrowers = 3
 	unblockStale := make(chan struct{})
@@ -869,9 +871,7 @@ func TestHistoricalDBCacheSingleflight(t *testing.T) {
 	store, versions := newTestStore(t, 2)
 	t.Cleanup(func() { store.Close() })
 	version := versions[0]
-	loadOK := func() (*memiavl.DB, error) {
-		return loadAtVersion(store.dir, store.opts, store.chainId, version)
-	}
+	loadOK := store.loaderAt(version)
 	errLoad := stderrors.New("load failed")
 	const borrowers = 8
 
@@ -975,9 +975,7 @@ func TestHistoricalDBCacheClosesOutsideLock(t *testing.T) {
 				return db.Close()
 			}
 			borrow := func(v int64) *historicalDBEntry {
-				e, err := cache.borrow(v, func() (*memiavl.DB, error) {
-					return loadAtVersion(store.dir, store.opts, store.chainId, v)
-				})
+				e, err := cache.borrow(v, store.loaderAt(v))
 				require.NoError(t, err)
 				return e
 			}
@@ -993,16 +991,15 @@ func TestHistoricalDBCacheWaitersSkipLoaderCloses(t *testing.T) {
 	store, versions := newTestStore(t, 2)
 	t.Cleanup(func() { store.Close() })
 	cache := newHistoricalDBCache(1, log.NewNopLogger())
-	loadVersion := func(v int64) func() (*memiavl.DB, error) {
-		return func() (*memiavl.DB, error) { return loadAtVersion(store.dir, store.opts, store.chainId, v) }
-	}
-	e, err := cache.borrow(versions[0], loadVersion(versions[0]))
+	e, err := cache.borrow(versions[0], store.loaderAt(versions[0]))
 	require.NoError(t, err)
 	cache.release(e)
 
 	// Only the first close blocks: the loader's close of the DB its insert evicts.
 	var once sync.Once
 	closing, unblockClose := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(unblockClose) })
+	t.Cleanup(unblock) // runs before store.Close, so a failed test doesn't leave the loader blocked
 	cache.closeDB = func(db *memiavl.DB) error {
 		once.Do(func() {
 			close(closing)
@@ -1011,7 +1008,7 @@ func TestHistoricalDBCacheWaitersSkipLoaderCloses(t *testing.T) {
 		return db.Close()
 	}
 	unblockLoad := make(chan struct{})
-	pending, _ := borrowJoined(t, cache, versions[1], 2, gatedLoad(unblockLoad, loadVersion(versions[1])))
+	pending, _ := borrowJoined(t, cache, versions[1], 2, gatedLoad(unblockLoad, store.loaderAt(versions[1])))
 	results := make(chan borrowResult, len(pending))
 	for _, ch := range pending {
 		go func() { results <- <-ch }()
@@ -1023,14 +1020,18 @@ func TestHistoricalDBCacheWaitersSkipLoaderCloses(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the loader never closed the evicted DB")
 	}
-	select {
-	case r := <-results:
-		cache.release(r.mustEntry(t))
-	case <-time.After(10 * time.Second):
-		t.Fatal("a joined waiter waited on the loader's close of an evicted DB")
+	next := func(msg string) borrowResult {
+		select {
+		case r := <-results:
+			return r
+		case <-time.After(10 * time.Second):
+			t.Fatal(msg)
+			return borrowResult{}
+		}
 	}
-	close(unblockClose)
-	cache.release((<-results).mustEntry(t))
+	cache.release(next("a joined waiter waited on the loader's close of an evicted DB").mustEntry(t))
+	unblock()
+	cache.release(next("the loader never returned").mustEntry(t))
 	require.NoError(t, cache.close())
 }
 
