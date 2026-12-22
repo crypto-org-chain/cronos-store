@@ -233,7 +233,7 @@ const (
 
 // IterateHistory calls fn for each write and delete in storeKey at a version in [startVersion, endVersion),
 // in key order and newest version first per key, in one pass over the store; fn owns the pair.
-// Version 0 is left out when skipVersionZero is set.
+// Version 0 is left out after SetSkipVersionZero(true).
 func (s Store) IterateHistory(storeKey string, startVersion, endVersion int64, fn func(version int64, pair *iavl.KVPair) error) error {
 	if startVersion < 0 || startVersion >= endVersion {
 		return fmt.Errorf("invalid version range [%d, %d)", startVersion, endVersion)

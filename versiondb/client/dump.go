@@ -285,7 +285,7 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 
 func splitWorkLoad(workers int, full Range) []Range {
 	size := (full.End - full.Start + int64(workers) - 1) / int64(workers)
-	// size is 0 for an empty range and can overflow below 1 for a huge --concurrency; chunks needs at least 1
+	// chunks needs at least 1, but size is 0 for an empty range and can wrap negative for a huge --concurrency
 	return slices.Collect(full.chunks(int(max(size, 1))))
 }
 
