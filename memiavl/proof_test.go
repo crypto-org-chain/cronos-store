@@ -21,18 +21,13 @@ func TestProofsEmptyTree(t *testing.T) {
 }
 
 func TestProofOutlivesSnapshotWhenZeroCopyDisabled(t *testing.T) {
-	tmpDir := t.TempDir()
 	tree := New(0)
 	for _, changes := range ChangeSets[:6] {
 		tree.ApplyChangeSet(changes)
 		_, _, err := tree.SaveVersion(true)
 		require.NoError(t, err)
 	}
-	require.NoError(t, tree.WriteSnapshot(tmpDir))
-
-	snapshot, err := OpenSnapshot(tmpDir)
-	require.NoError(t, err)
-	ptree := NewFromSnapshot(snapshot, false, 0)
+	ptree := NewFromSnapshot(openTestSnapshot(t, tree), false, 0)
 
 	existKey := []byte("hello1")
 	exist, err := ptree.GetMembershipProof(existKey)
@@ -73,7 +68,6 @@ func TestProofs(t *testing.T) {
 		{[]byte("hello1"), []byte("aello00")},
 	}
 
-	tmpDir := t.TempDir()
 	tree := New(0)
 
 	for i, tc := range testCases {
@@ -92,10 +86,7 @@ func TestProofs(t *testing.T) {
 			require.True(t, tree.VerifyNonMembership(proof, tc.nonExistKey))
 
 			// test persisted tree
-			require.NoError(t, tree.WriteSnapshot(tmpDir))
-			snapshot, err := OpenSnapshot(tmpDir)
-			require.NoError(t, err)
-			ptree := NewFromSnapshot(snapshot, true, 0)
+			ptree := NewFromSnapshot(openTestSnapshot(t, tree), true, 0)
 			defer ptree.Close()
 
 			proof, err = ptree.GetMembershipProof(tc.existKey)

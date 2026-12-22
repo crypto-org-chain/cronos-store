@@ -2,7 +2,6 @@ package memiavl
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"math/rand"
@@ -14,13 +13,12 @@ import (
 	"github.com/tidwall/btree"
 )
 
-// BenchmarkHashNodeLeaf measures HashNode on a leaf node (pool path).
+// BenchmarkHashNodeLeaf measures HashNode on a leaf node.
 func BenchmarkHashNodeLeaf(b *testing.B) {
 	node := newLeafNode([]byte("benchmark-key-0001"), []byte("benchmark-value-0001"), 1)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		node.hash = nil
 		_ = HashNode(node)
 	}
 }
@@ -45,24 +43,7 @@ func BenchmarkHashNodeInner(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		inner.hash = nil
 		_ = HashNode(inner)
-	}
-}
-
-// BenchmarkHashNodeNoPool is the baseline: sha256.New() without pooling.
-// Used to quantify the allocation savings of the pool approach.
-func BenchmarkHashNodeNoPool(b *testing.B) {
-	node := newLeafNode([]byte("benchmark-key-0001"), []byte("benchmark-value-0001"), 1)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		node.hash = nil
-		h := sha256.New()
-		if err := writeHashBytes(node, h); err != nil {
-			b.Fatal(err)
-		}
-		_ = h.Sum(nil)
 	}
 }
 
@@ -108,11 +89,7 @@ func BenchmarkRandomGet(b *testing.B) {
 		tree.set(item.key, item.value)
 	}
 
-	snapshotDir := b.TempDir()
-	err := tree.WriteSnapshot(snapshotDir)
-	require.NoError(b, err)
-	snapshot, err := OpenSnapshot(snapshotDir)
-	require.NoError(b, err)
+	snapshot := openTestSnapshot(b, tree)
 	defer snapshot.Close()
 
 	b.Run("memiavl", func(b *testing.B) {
