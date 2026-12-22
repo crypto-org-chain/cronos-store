@@ -2,7 +2,6 @@ package client
 
 import (
 	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
-	"github.com/linxGnu/grocksdb"
 	"github.com/spf13/cobra"
 )
 
@@ -30,26 +29,18 @@ func FixDataCmd(defaultStores []string) *cobra.Command {
 				stores = defaultStores
 			}
 
-			var (
-				db       *grocksdb.DB
-				cfHandle *grocksdb.ColumnFamilyHandle
-			)
-
+			var versionDB tsrocksdb.Store
 			if dryRun {
-				db, cfHandle, err = tsrocksdb.OpenVersionDBForReadOnly(dir, false)
+				versionDB, err = tsrocksdb.NewReadOnlyStore(dir, false)
 			} else {
-				db, cfHandle, err = tsrocksdb.OpenVersionDB(dir)
+				versionDB, err = tsrocksdb.NewStore(dir)
 			}
 			if err != nil {
 				return err
 			}
+			defer versionDB.Close()
 
-			versionDB := tsrocksdb.NewStoreWithDB(db, cfHandle)
-			if err := versionDB.FixData(stores, dryRun); err != nil {
-				return err
-			}
-
-			return nil
+			return versionDB.FixData(stores, dryRun)
 		},
 	}
 
