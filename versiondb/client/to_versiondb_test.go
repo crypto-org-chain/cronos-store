@@ -72,6 +72,7 @@ func TestChangeSetToVersionDBCmdRejectsInvalidStore(t *testing.T) {
 		{name: "missing store", args: nil},
 		{name: "blank store", args: []string{"--" + flagStore, " "}},
 		{name: "space-padded store", args: []string{"--" + flagStore, " " + testStoreKey}},
+		{name: "space-separated stores", args: []string{"--" + flagStore, testStoreKey + " " + testOtherStoreKey}},
 	}
 
 	for _, tc := range testCases {

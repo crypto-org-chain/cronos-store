@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/spf13/cobra"
 )
@@ -29,9 +30,9 @@ var (
 	errInvalidStoreName = errors.New("invalid store name")
 )
 
-// checkStoreName rejects names that would select the wrong key prefix, such as a blank or space-padded one.
+// checkStoreName rejects names that would select the wrong key prefix: store keys never contain whitespace.
 func checkStoreName(name string) error {
-	if name == "" || strings.TrimSpace(name) != name {
+	if name == "" || strings.ContainsFunc(name, unicode.IsSpace) {
 		return fmt.Errorf("%w: %q", errInvalidStoreName, name)
 	}
 	return nil

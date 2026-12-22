@@ -78,6 +78,12 @@ func (s *FixDataCmdSuite) TestFixDataCmd() {
 			expErrMsg: errMsgInvalidStoreName,
 		},
 		{
+			name:      "space-separated store list in one flag is rejected",
+			malleate:  func(string) {},
+			args:      []string{"--" + FlagStore, testStoreKey + " " + testOtherStoreKey},
+			expErrMsg: errMsgInvalidStoreName,
+		},
+		{
 			name:      "blank store name next to a valid one is rejected",
 			malleate:  func(string) {},
 			args:      []string{"--" + FlagStore, testStoreKey, "--" + FlagStore, ""},
