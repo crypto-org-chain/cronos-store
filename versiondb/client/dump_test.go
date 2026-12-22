@@ -45,13 +45,11 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 	}
 	expDumps := map[string]map[int64][]*iavl.KVPair{
 		testStoreKey: {
-			0: nil,
 			1: {{Key: []byte("a"), Value: []byte("a1")}},
 			2: {{Key: []byte("b"), Value: []byte("b2")}},
 			3: {{Key: []byte("a"), Value: []byte("a3")}},
 		},
 		testOtherStoreKey: {
-			0: nil,
 			1: nil,
 			2: {{Key: []byte("x"), Value: []byte("x2")}},
 			3: nil,
@@ -66,9 +64,15 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 		expErrMsg   string
 	}{
 		{
-			name:        "default range dumps up to the latest version",
+			name:        "end defaults to the latest version",
 			malleate:    populate,
-			expVersions: []int64{0, 1, 2, 3},
+			args:        []string{"--" + flagStartVersion, "1"},
+			expVersions: []int64{1, 2, 3},
+		},
+		{
+			name:      "start version is required",
+			malleate:  populate,
+			expErrMsg: `required flag(s) "` + flagStartVersion + `" not set`,
 		},
 		{
 			name:        "explicit range is end-exclusive",
@@ -91,12 +95,13 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 		{
 			name:      "negative end version is rejected before opening the db",
 			malleate:  func(string) {},
-			args:      []string{"--" + flagEndVersion, "-1"},
+			args:      []string{"--" + flagStartVersion, "1", "--" + flagEndVersion, "-1"},
 			expErrMsg: "invalid end version: -1",
 		},
 		{
 			name:      "missing db is not created",
 			malleate:  func(string) {},
+			args:      []string{"--" + flagStartVersion, "1"},
 			expErrMsg: "IO error",
 		},
 		{

@@ -552,6 +552,10 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 		},
 	}
 	addVersionRangeFlags(cmd, dumpStartVersionUsage, dumpEndVersionUsage)
+	// every version in the range gets a file per store, so an implicit start of 0 would scan the whole chain
+	if err := cmd.MarkFlagRequired(flagStartVersion); err != nil {
+		panic(err)
+	}
 	return cmd
 }
 
