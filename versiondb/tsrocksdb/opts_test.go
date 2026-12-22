@@ -149,6 +149,7 @@ func (s *OptsSuite) TestOpenStoreFreesOptions() {
 	}
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
+			before := liveNativeComparators()
 			var passed []any
 			store, err := openStore(s.T().TempDir(), newDefaultDBOpts(), func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
 				passed = []any{opts}
@@ -161,16 +162,21 @@ func (s *OptsSuite) TestOpenStoreFreesOptions() {
 				s.Require().Error(err)
 			} else {
 				s.Require().NoError(err)
+				s.Require().Equal(before+1, liveNativeComparators(), "options freed while the db is open")
 				s.Require().NoError(store.Close())
 			}
+			s.Require().Equal(before, liveNativeComparators(), "options not freed after Close")
 			s.requireFreed(passed...)
 		})
 	}
 }
 
 func (s *OptsSuite) TestSSTFileWriterFreesOptionsOnDestroy() {
+	before := liveNativeComparators()
 	w := NewSSTFileWriter(NewVersionDBOpts(true))
+	s.Require().Equal(before+1, liveNativeComparators(), "options freed while the writer is open")
 	w.Destroy()
+	s.Require().Equal(before, liveNativeComparators(), "options not freed after Destroy")
 	s.requireFreed(w.SSTFileWriter, w.opts, w.envOpts)
 }
 

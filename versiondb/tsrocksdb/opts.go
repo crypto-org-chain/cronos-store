@@ -13,6 +13,7 @@ const (
 )
 
 // NewVersionDBOpts returns the options used for the versiondb column family.
+// Free them only after every db or sst writer that uses them is closed or destroyed; the db keeps a raw pointer to their comparator.
 // FIXME: we don't enable dict compression for SSTFileWriter, because otherwise the file writer won't report correct file size.
 // https://github.com/facebook/rocksdb/issues/11146
 func NewVersionDBOpts(sstFileWriter bool) *grocksdb.Options {
