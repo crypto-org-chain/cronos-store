@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- [#165](https://github.com/crypto-org-chain/cronos-store/pull/165) build(deps): bump grocksdb to v1.11.1 and RocksDB to v11.1.2 (requires RocksDB >= 11.1)
 - [#168](https://github.com/crypto-org-chain/cronos-store/pull/168) perf(memiavl): walk persisted leaves by index in the iterator
 - [#167](https://github.com/crypto-org-chain/cronos-store/pull/167) perf(memiavl): keep the MemNode hash inline and hash without allocations
 - [#106](https://github.com/crypto-org-chain/cronos-store/pull/106) fix(memiavl): reject metadata with no commit info and cache a snapshot-0 marker instead of the initial-version fallback (a writable Load recreates snapshot-0 if its metadata was torn before any commit)
