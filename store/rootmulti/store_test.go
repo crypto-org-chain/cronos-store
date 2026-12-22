@@ -989,6 +989,51 @@ func TestHistoricalDBCacheClosesOutsideLock(t *testing.T) {
 	}
 }
 
+func TestHistoricalDBCacheWaitersSkipLoaderCloses(t *testing.T) {
+	store, versions := newTestStore(t, 2)
+	t.Cleanup(func() { store.Close() })
+	cache := newHistoricalDBCache(1, log.NewNopLogger())
+	loadVersion := func(v int64) func() (*memiavl.DB, error) {
+		return func() (*memiavl.DB, error) { return loadAtVersion(store.dir, store.opts, store.chainId, v) }
+	}
+	e, err := cache.borrow(versions[0], loadVersion(versions[0]))
+	require.NoError(t, err)
+	cache.release(e)
+
+	// Only the first close blocks: the loader's close of the DB its insert evicts.
+	var once sync.Once
+	closing, unblockClose := make(chan struct{}), make(chan struct{})
+	cache.closeDB = func(db *memiavl.DB) error {
+		once.Do(func() {
+			close(closing)
+			<-unblockClose
+		})
+		return db.Close()
+	}
+	unblockLoad := make(chan struct{})
+	pending, _ := borrowJoined(t, cache, versions[1], 2, gatedLoad(unblockLoad, loadVersion(versions[1])))
+	results := make(chan borrowResult, len(pending))
+	for _, ch := range pending {
+		go func() { results <- <-ch }()
+	}
+	close(unblockLoad)
+
+	select {
+	case <-closing:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the loader never closed the evicted DB")
+	}
+	select {
+	case r := <-results:
+		cache.release(r.mustEntry(t))
+	case <-time.After(10 * time.Second):
+		t.Fatal("a joined waiter waited on the loader's close of an evicted DB")
+	}
+	close(unblockClose)
+	cache.release((<-results).mustEntry(t))
+	require.NoError(t, cache.close())
+}
+
 func TestHistoricalDBCacheCloseMidLoad(t *testing.T) {
 	store, versions := newTestStore(t, 2)
 	t.Cleanup(func() { store.Close() })
