@@ -247,3 +247,30 @@ func (s *FlagsSuite) TestGetStoresOrDefault() {
 		})
 	}
 }
+
+func (s *FlagsSuite) TestCheckStoreName() {
+	testCases := []struct {
+		name      string
+		storeName string
+		expErr    bool
+	}{
+		{name: "valid", storeName: testStoreKey},
+		{name: "empty", storeName: "", expErr: true},
+		{name: "padded with a space", storeName: " " + testStoreKey, expErr: true},
+		{name: "two names separated by a space", storeName: testStoreKey + " " + testOtherStoreKey, expErr: true},
+		{name: "tab", storeName: testStoreKey + "\t", expErr: true},
+		{name: "newline", storeName: testStoreKey + "\n", expErr: true},
+		{name: "non-breaking space", storeName: testStoreKey + "\u00a0", expErr: true},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			err := checkStoreName(tc.storeName)
+			if tc.expErr {
+				s.Require().ErrorIs(err, errInvalidStoreName)
+				return
+			}
+			s.Require().NoError(err)
+		})
+	}
+}

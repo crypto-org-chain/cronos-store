@@ -30,7 +30,7 @@ var (
 	errInvalidStoreName = errors.New("invalid store name")
 )
 
-// checkStoreName rejects names that would select the wrong key prefix: store keys never contain whitespace.
+// checkStoreName applies the rule --stores already implies by splitting on whitespace: a store name is non-empty with no whitespace.
 func checkStoreName(name string) error {
 	if name == "" || strings.ContainsFunc(name, unicode.IsSpace) {
 		return fmt.Errorf("%w: %q", errInvalidStoreName, name)

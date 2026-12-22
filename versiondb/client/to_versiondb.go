@@ -54,5 +54,8 @@ func ChangeSetToVersionDBCmd() *cobra.Command {
 	}
 
 	cmd.Flags().String(flagStore, "", "store name, the keys are prefixed with \"s/k:{store}/\"")
+	if err := cmd.MarkFlagRequired(flagStore); err != nil {
+		panic(err)
+	}
 	return cmd
 }
