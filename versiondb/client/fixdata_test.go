@@ -39,6 +39,7 @@ func (s *FixDataCmdSuite) TestFixDataCmd() {
 		name      string
 		malleate  func(dir string)
 		args      []string
+		stores    []string
 		expValue  []byte
 		expErrMsg string
 	}{
@@ -58,6 +59,12 @@ func (s *FixDataCmdSuite) TestFixDataCmd() {
 			args:      []string{"--" + FlagDryRun},
 			expErrMsg: "IO error",
 		},
+		{
+			name:      "empty store list is rejected before the db is created",
+			malleate:  func(string) {},
+			stores:    []string{},
+			expErrMsg: errMsgNoStores,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -65,7 +72,11 @@ func (s *FixDataCmdSuite) TestFixDataCmd() {
 			dir := filepath.Join(s.T().TempDir(), "versiondb")
 			tc.malleate(dir)
 
-			cmd := FixDataCmd([]string{testStoreKey})
+			stores := []string{testStoreKey}
+			if tc.stores != nil {
+				stores = tc.stores
+			}
+			cmd := FixDataCmd(stores)
 			cmd.SetArgs(append([]string{dir}, tc.args...))
 			err := cmd.Execute()
 			if tc.expErrMsg != "" {

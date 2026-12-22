@@ -307,6 +307,7 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 		name        string
 		malleate    func(dir string)
 		args        []string
+		stores      []string
 		expVersions []int64
 		expOutput   string
 		expErrMsg   string
@@ -371,6 +372,13 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			args:      []string{"--" + flagStartVersion, "1", "--" + flagVersionsPerPass, "0"},
 			expErrMsg: "invalid --versions-per-pass: 0, must be at least 1",
 		},
+		{
+			name:      "empty store list is rejected before opening the db",
+			malleate:  func(string) {},
+			args:      []string{"--" + flagStartVersion, "1"},
+			stores:    []string{},
+			expErrMsg: errMsgNoStores,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -382,7 +390,11 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			_, statErr := os.Stat(dir)
 			dbExisted := statErr == nil
 
-			out, err := s.execute(DumpVersionDBChangeSetCmd([]string{testStoreKey, testOtherStoreKey}), "", append([]string{dir, outDir}, tc.args...))
+			stores := []string{testStoreKey, testOtherStoreKey}
+			if tc.stores != nil {
+				stores = tc.stores
+			}
+			out, err := s.execute(DumpVersionDBChangeSetCmd(stores), "", append([]string{dir, outDir}, tc.args...))
 			if tc.expErrMsg != "" {
 				s.Require().ErrorContains(err, tc.expErrMsg)
 				s.Require().NoDirExists(outDir)

@@ -226,6 +226,9 @@ func (s *FlagsSuite) TestGetStoresOrDefault() {
 		{name: "flag overrides defaults", args: []string{"--" + flagStores, testStoreKey + " " + testOtherStoreKey}, defaultStores: []string{"acc"}, exp: []string{testStoreKey, testOtherStoreKey}},
 		{name: "empty flag uses defaults", defaultStores: []string{testOtherStoreKey}, exp: []string{testOtherStoreKey}},
 		{name: "empty flag and no defaults", expErrMsg: errMsgNoStores},
+		{name: "blank flag uses defaults", args: []string{"--" + flagStores, " "}, defaultStores: []string{testOtherStoreKey}, exp: []string{testOtherStoreKey}},
+		{name: "blank flag and no defaults", args: []string{"--" + flagStores, " "}, expErrMsg: errMsgNoStores},
+		{name: "repeated spaces give no blank store", args: []string{"--" + flagStores, " " + testStoreKey + "  " + testOtherStoreKey + " "}, exp: []string{testStoreKey, testOtherStoreKey}},
 	}
 
 	for _, tc := range testCases {

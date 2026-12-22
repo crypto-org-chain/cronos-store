@@ -28,6 +28,9 @@ func FixDataCmd(defaultStores []string) *cobra.Command {
 			if len(stores) == 0 {
 				stores = defaultStores
 			}
+			if len(stores) == 0 {
+				return errNoStores
+			}
 
 			var versionDB tsrocksdb.Store
 			if dryRun {

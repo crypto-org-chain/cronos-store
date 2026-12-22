@@ -493,6 +493,9 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dir := args[0]
 			outDir := args[1]
+			if len(defaultStores) == 0 {
+				return errNoStores
+			}
 
 			versions, err := parseVersionRange(cmd)
 			if err != nil {

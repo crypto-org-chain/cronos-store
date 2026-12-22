@@ -24,16 +24,19 @@ func ListDefaultStoresCmd(stores []string) *cobra.Command {
 	return cmd
 }
 
+var errNoStores = errors.New("no stores")
+
+// GetStoresOrDefault treats a blank --stores like an unset one.
 func GetStoresOrDefault(cmd *cobra.Command, defaultStores []string) ([]string, error) {
-	stores, err := cmd.Flags().GetString(flagStores)
+	flagValue, err := cmd.Flags().GetString(flagStores)
 	if err != nil {
 		return nil, err
 	}
-	if len(stores) == 0 {
-		if len(defaultStores) == 0 {
-			return nil, errors.New("no stores")
-		}
-		return defaultStores, nil
+	if stores := strings.Fields(flagValue); len(stores) > 0 {
+		return stores, nil
 	}
-	return strings.Split(stores, " "), nil
+	if len(defaultStores) == 0 {
+		return nil, errNoStores
+	}
+	return defaultStores, nil
 }
