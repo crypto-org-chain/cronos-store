@@ -69,6 +69,7 @@ jobs:
           private-key: "${{ secrets.APP_PRIVATE_KEY }}"
           permission-contents: write
       # An API commit is signed by GitHub, as branch rules may require; it fails if anyone pushed after Dependabot.
+      # [dependabot skip] lets Dependabot force-push over this commit, so it keeps rebasing the PR.
       - name: Commit changes
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
@@ -99,7 +100,7 @@ jobs:
             --arg repo "$GITHUB_REPOSITORY" \
             --arg branch "$GITHUB_HEAD_REF" \
             --arg head "$HEAD_SHA" \
-            --arg msg "$PR_TITLE for all modules" \
+            --arg msg "$PR_TITLE for all modules [dependabot skip]" \
             --slurpfile additions "$tmp/additions.jsonl" \
             --slurpfile deletions "$tmp/deletions.jsonl" \
             '{
