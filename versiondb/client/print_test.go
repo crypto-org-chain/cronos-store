@@ -67,6 +67,12 @@ func (s *PrintChangeSetCmdSuite) TestVersionRange() {
 			expVersions: []int64{2, 3},
 			noParse:     true,
 		},
+		{
+			name:        "version numbers only, all versions by default",
+			args:        []string{"--" + flagNoParseChangeset},
+			expVersions: versions,
+			noParse:     true,
+		},
 	}
 
 	for _, tc := range testCases {
