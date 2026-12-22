@@ -20,14 +20,14 @@ type historicalDBEntry struct {
 
 // historicalDBCache is a small bounded LRU cache of read-only DBs keyed by version.
 type historicalDBCache struct {
-	mu        sync.Mutex // never held across a DB close, which can take milliseconds
+	mu        sync.Mutex // never held across a DB release, whose close can take milliseconds
 	maxSize   int
 	entries   []historicalDBEntry // index 0 is most-recently used
 	loading   map[int64]*historicalDBLoad
 	closed    bool
 	loadSem   chan struct{} // bounds concurrent slow-path loads to maxSize
 	logger    log.Logger
-	releaseDB func(*pinnedDB) error // replaced in tests to check releases happen outside c.mu
+	releaseDB func(*pinnedDB) error // replaced in tests to observe or block releases
 }
 
 // historicalDBLoad is an in-flight load that concurrent misses for the same
@@ -74,6 +74,7 @@ func (c *historicalDBCache) lookup(version int64) *pinnedDB {
 // borrow returns version's DB with a reference the caller must release, loading it
 // if it is not cached. Concurrent misses for one version share a single load.
 // load returns a DB holding one reference, which goes to the first borrower; the cache adds its own when it lists the DB.
+// load must return a non-nil DB when err is nil.
 func (c *historicalDBCache) borrow(version int64, load func() (*pinnedDB, error)) (*pinnedDB, error) {
 	db, call, own, err := c.claim(version)
 	switch {
@@ -114,11 +115,11 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 	loadErr := errHistoricalDBLoadAborted
 	call.err = errHistoricalDBLoadAborted
 	defer func() {
-		unheld := c.publish(version, call, db, loadErr)
+		toRelease := c.publish(version, call, db, loadErr)
 		if call.db == nil && db != nil {
-			unheld = append(unheld, db) // the load's own reference to a DB nobody got
+			toRelease = append(toRelease, db) // the load's own reference to a DB nobody got
 		}
-		c.releaseLogged(unheld...)
+		c.releaseLogged(toRelease...)
 	}()
 
 	// Cap concurrent loads at maxSize so a burst of distinct-version queries
@@ -130,7 +131,7 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 }
 
 // publish sets call's result and wakes its waiters, even on panic. It caches db unless the load failed,
-// the cache closed, or the load was invalidated, and returns the DB caching evicted, to release after unlocking c.mu.
+// the cache closed, or the load was invalidated, and returns the DB insert evicted, if any, to release after unlocking c.mu.
 func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *pinnedDB, loadErr error) (evicted []*pinnedDB) {
 	defer close(call.done) // after the unlock, so waiters never wait on the releases that follow
 	c.mu.Lock()
