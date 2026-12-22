@@ -1,32 +1,33 @@
 package client
 
 import (
+	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/suite"
 )
 
-type VersionRangeFlagsSuite struct {
+type VersionRangeSuite struct {
 	suite.Suite
 }
 
-func TestVersionRangeFlagsSuite(t *testing.T) {
-	suite.Run(t, new(VersionRangeFlagsSuite))
+func TestVersionRangeSuite(t *testing.T) {
+	suite.Run(t, new(VersionRangeSuite))
 }
 
-func (s *VersionRangeFlagsSuite) TestGetVersionRange() {
+func (s *VersionRangeSuite) TestParseVersionRange() {
 	testCases := []struct {
-		name     string
-		args     []string
-		expStart int64
-		expEnd   int64
+		name      string
+		args      []string
+		exp       versionRange
+		expErrMsg string
 	}{
-		{name: "defaults leave end unset"},
-		{name: "start only", args: []string{"--" + flagStartVersion, "3"}, expStart: 3},
-		{name: "start and end", args: []string{"--" + flagStartVersion, "3", "--" + flagEndVersion, "5"}, expStart: 3, expEnd: 5},
-		// each command decides what a negative version means
-		{name: "negative versions pass through", args: []string{"--" + flagStartVersion, "-1", "--" + flagEndVersion, "-2"}, expStart: -1, expEnd: -2},
+		{name: "defaults leave the range open"},
+		{name: "start and end", args: []string{"--" + flagStartVersion, "3", "--" + flagEndVersion, "5"}, exp: versionRange{start: 3, end: 5}},
+		{name: "negative start", args: []string{"--" + flagStartVersion, "-1"}, expErrMsg: "invalid start version: -1"},
+		{name: "negative end", args: []string{"--" + flagEndVersion, "-2"}, expErrMsg: "invalid end version: -2"},
 	}
 
 	for _, tc := range testCases {
@@ -35,10 +36,96 @@ func (s *VersionRangeFlagsSuite) TestGetVersionRange() {
 			addVersionRangeFlags(cmd, "", "")
 			s.Require().NoError(cmd.ParseFlags(tc.args))
 
-			start, end, err := getVersionRange(cmd)
+			versions, err := parseVersionRange(cmd)
+			if tc.expErrMsg != "" {
+				s.Require().EqualError(err, tc.expErrMsg)
+				return
+			}
 			s.Require().NoError(err)
-			s.Require().Equal(tc.expStart, start)
-			s.Require().Equal(tc.expEnd, end)
+			s.Require().Equal(tc.exp, versions)
+		})
+	}
+}
+
+func (s *VersionRangeSuite) TestResolve() {
+	errLatest := errors.New("latest failed")
+	testCases := []struct {
+		name      string
+		versions  versionRange
+		latest    func() (int64, error)
+		exp       versionRange
+		expOutput string
+		expErr    error
+		expErrMsg string
+	}{
+		{
+			name:      "open end defaults to latest + 1",
+			versions:  versionRange{start: 2},
+			latest:    func() (int64, error) { return 4, nil },
+			exp:       versionRange{start: 2, end: 5},
+			expOutput: "end version not specified, default to latest version + 1, 5\n",
+		},
+		{
+			name:     "explicit end skips latest",
+			versions: versionRange{start: 2, end: 3},
+			latest:   func() (int64, error) { panic("latest must not be called") },
+			exp:      versionRange{start: 2, end: 3},
+		},
+		{
+			name:     "latest error",
+			versions: versionRange{},
+			latest:   func() (int64, error) { return 0, errLatest },
+			expErr:   errLatest,
+		},
+		{
+			name:      "explicit empty range",
+			versions:  versionRange{start: 3, end: 3},
+			expErrMsg: "invalid version range: 3 >= 3",
+		},
+		{
+			name:      "start beyond latest",
+			versions:  versionRange{start: 6},
+			latest:    func() (int64, error) { return 4, nil },
+			expErrMsg: "invalid version range: 6 >= 5",
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			var out bytes.Buffer
+			versions, err := tc.versions.resolve(&out, tc.latest)
+			switch {
+			case tc.expErr != nil:
+				s.Require().ErrorIs(err, tc.expErr)
+			case tc.expErrMsg != "":
+				s.Require().EqualError(err, tc.expErrMsg)
+			default:
+				s.Require().NoError(err)
+				s.Require().Equal(tc.exp, versions)
+				s.Require().Equal(tc.expOutput, out.String())
+			}
+		})
+	}
+}
+
+func (s *VersionRangeSuite) TestBounds() {
+	testCases := []struct {
+		name      string
+		versions  versionRange
+		version   int64
+		expBefore bool
+		expPast   bool
+	}{
+		{name: "below start", versions: versionRange{start: 2, end: 4}, version: 1, expBefore: true},
+		{name: "start is inclusive", versions: versionRange{start: 2, end: 4}, version: 2},
+		{name: "end is exclusive", versions: versionRange{start: 2, end: 4}, version: 4, expPast: true},
+		{name: "open end is never past", versions: versionRange{start: 2}, version: 1 << 40},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.Require().Equal(tc.expBefore, tc.versions.before(tc.version))
+			s.Require().Equal(tc.expPast, tc.versions.past(tc.version))
 		})
 	}
 }

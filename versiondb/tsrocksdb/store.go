@@ -61,6 +61,15 @@ func NewStore(dir string) (Store, error) {
 	}, nil
 }
 
+// NewReadOnlyStore opens an existing versiondb without creating it; writes through the store fail.
+func NewReadOnlyStore(dir string) (Store, error) {
+	db, cfHandle, err := OpenVersionDBForReadOnly(dir, false)
+	if err != nil {
+		return Store{}, err
+	}
+	return NewStoreWithDB(db, cfHandle), nil
+}
+
 func NewStoreWithDB(db *grocksdb.DB, cfHandle *grocksdb.ColumnFamilyHandle) Store {
 	return Store{
 		db:       db,

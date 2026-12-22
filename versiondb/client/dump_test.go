@@ -1,9 +1,11 @@
 package client
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cosmos/iavl"
@@ -61,6 +63,7 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 		malleate    func(dir string)
 		args        []string
 		expVersions []int64
+		expOutput   string
 		expErrMsg   string
 	}{
 		{
@@ -68,6 +71,7 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			malleate:    populate,
 			args:        []string{"--" + flagStartVersion, "1"},
 			expVersions: []int64{1, 2, 3},
+			expOutput:   "end version not specified, default to latest version + 1, 4\n",
 		},
 		{
 			name:      "start version is required",
@@ -121,7 +125,9 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			_, statErr := os.Stat(dir)
 			dbExisted := statErr == nil
 
+			var out bytes.Buffer
 			cmd := DumpVersionDBChangeSetCmd([]string{testStoreKey, testOtherStoreKey})
+			cmd.SetOut(&out)
 			cmd.SetArgs(append([]string{dir, outDir}, tc.args...))
 			err := cmd.Execute()
 			if tc.expErrMsg != "" {
@@ -133,11 +139,15 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			}
 			s.Require().NoError(err)
 
+			var expOut strings.Builder
+			expOut.WriteString(tc.expOutput)
 			var expFiles []string
 			for _, storeKey := range []string{testStoreKey, testOtherStoreKey} {
 				for _, version := range tc.expVersions {
 					name := fmt.Sprintf("%s-%d", storeKey, version)
 					expFiles = append(expFiles, name)
+					fmt.Fprintf(&expOut, "begin dumping versiondb changeset %s at version %d\n", storeKey, version)
+					fmt.Fprintf(&expOut, "finish dumping versiondb changeset %s at version %d\n", storeKey, version)
 					s.Require().Equal(
 						map[int64][]*iavl.KVPair{version: expDumps[storeKey][version]},
 						s.readDump(filepath.Join(outDir, name)),
@@ -146,6 +156,7 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 				}
 			}
 			s.Require().ElementsMatch(expFiles, s.listFiles(outDir))
+			s.Require().Equal(expOut.String(), out.String())
 		})
 	}
 }

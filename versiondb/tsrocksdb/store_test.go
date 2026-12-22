@@ -2,6 +2,7 @@ package tsrocksdb
 
 import (
 	"encoding/binary"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -20,6 +21,31 @@ func TestTSVersionDB(t *testing.T) {
 		require.NoError(t, err)
 		return store
 	})
+}
+
+func TestNewReadOnlyStore(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	_, err := NewReadOnlyStore(missing)
+	require.Error(t, err)
+	require.NoDirExists(t, missing)
+
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	require.NoError(t, err)
+	require.NoError(t, store.PutAtVersion(1, []*types.StoreKVPair{{StoreKey: testStoreKey, Key: []byte("k"), Value: []byte("v")}}))
+	require.NoError(t, store.Close())
+
+	store, err = NewReadOnlyStore(dir)
+	require.NoError(t, err)
+	defer store.Close()
+
+	v, err := store.GetLatestVersion()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), v)
+	value, err := store.GetAtVersion(testStoreKey, []byte("k"), versionPtr(1))
+	require.NoError(t, err)
+	require.Equal(t, []byte("v"), value)
+	require.Error(t, store.PutAtVersion(2, []*types.StoreKVPair{{StoreKey: testStoreKey, Key: []byte("k"), Value: []byte("v2")}}))
 }
 
 func TestImport(t *testing.T) {

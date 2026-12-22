@@ -49,7 +49,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 
 			cacheSize := cast.ToInt(ctx.Viper.Get(server.FlagIAVLCacheSize))
 
-			startVersion, endVersion, err := getVersionRange(cmd)
+			versions, err := parseVersionRange(cmd)
 			if err != nil {
 				return err
 			}
@@ -78,16 +78,13 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
-			if endVersion == 0 {
+			versions, err = versions.resolve(cmd.OutOrStdout(), func() (int64, error) {
 				// use the latest version of the first store for all stores
 				prefix := []byte(fmt.Sprintf(tsrocksdb.StorePrefixTpl, stores[0]))
-				tree := iavl.NewMutableTree(iavldb.NewWrapper((dbm.NewPrefixDB(db, prefix))), 0, true, log.NewNopLogger())
-				latestVersion, err := tree.LoadVersion(0)
-				if err != nil {
-					return err
-				}
-				endVersion = latestVersion + 1
-				fmt.Println("end version not specified, default to latest version + 1,", endVersion)
+				return iavl.NewMutableTree(iavldb.NewWrapper(dbm.NewPrefixDB(db, prefix)), 0, true, log.NewNopLogger()).LoadVersion(0)
+			})
+			if err != nil {
+				return err
 			}
 
 			// create fixed size task pool with big enough buffer.
@@ -109,9 +106,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 					fmt.Println("skip empty store")
 					continue
 				}
-				if startVersion > storeStartVersion {
-					storeStartVersion = startVersion
-				}
+				storeStartVersion = max(storeStartVersion, versions.start)
 
 				// share the iavl tree between tasks to reuse the node cache
 				iavlTreePool := sync.Pool{
@@ -123,11 +118,8 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 
 				// first split work load into chunks
 				var chunks []chunk
-				for i := storeStartVersion; i < endVersion; i += int64(chunkSize) {
-					end := i + int64(chunkSize)
-					if end > endVersion {
-						end = endVersion
-					}
+				for i := storeStartVersion; i < versions.end; i += int64(chunkSize) {
+					end := min(i+int64(chunkSize), versions.end)
 
 					var taskFiles []string
 					group, _ := pool.GroupContext(context.Background())
@@ -185,7 +177,7 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
-			startVersion, endVersion, err := getVersionRange(cmd)
+			versions, err := parseVersionRange(cmd)
 			if err != nil {
 				return err
 			}
@@ -224,15 +216,10 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 				fmt.Println("memiavl wal is empty, nothing to dump")
 				return nil
 			}
-			if startVersion == 0 || startVersion < firstVersion {
-				startVersion = firstVersion
-			}
-
-			if endVersion == 0 {
-				endVersion = db.Version() + 1
-			}
-			if endVersion <= startVersion {
-				return fmt.Errorf("invalid version range: %d >= %d", startVersion, endVersion)
+			versions.start = max(versions.start, firstVersion)
+			versions, err = versions.resolve(cmd.OutOrStdout(), func() (int64, error) { return db.Version(), nil })
+			if err != nil {
+				return err
 			}
 
 			storeFirstVersions, err := db.FirstStoreVersions(stores)
@@ -247,23 +234,20 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 					continue
 				}
 
-				storeStart := startVersion
+				storeStart := versions.start
 				if v, ok := storeFirstVersions[store]; ok && v > storeStart {
 					storeStart = v
 				}
-				if storeStart >= endVersion {
+				if storeStart >= versions.end {
 					fmt.Printf("skip store %s due to empty range\n", store)
 					continue
 				}
 
-				fmt.Printf("begin store %s from %d to %d\n", store, storeStart, endVersion)
+				fmt.Printf("begin store %s from %d to %d\n", store, storeStart, versions.end)
 
 				var chunks []chunk
-				for i := storeStart; i < endVersion; i += int64(chunkSize) {
-					end := i + int64(chunkSize)
-					if end > endVersion {
-						end = endVersion
-					}
+				for i := storeStart; i < versions.end; i += int64(chunkSize) {
+					end := min(i+int64(chunkSize), versions.end)
 
 					taskFile := filepath.Join(outDir, fmt.Sprintf("tmp-%s-%d.snappy", store, i))
 					if err := dumpRangeBlocksMemiavl(taskFile, tree, Range{Start: i, End: end}); err != nil {
@@ -505,33 +489,20 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			dir := args[0]
 			outDir := args[1]
 
-			startVersion, endVersion, err := getVersionRange(cmd)
+			versions, err := parseVersionRange(cmd)
 			if err != nil {
 				return err
 			}
-			if startVersion < 0 {
-				return fmt.Errorf("invalid start version: %d", startVersion)
-			}
-			if endVersion < 0 {
-				return fmt.Errorf("invalid end version: %d", endVersion)
-			}
-			db, cfHandle, err := tsrocksdb.OpenVersionDBForReadOnly(dir, false)
+			versionDB, err := tsrocksdb.NewReadOnlyStore(dir)
 			if err != nil {
 				return err
 			}
-			versionDB := tsrocksdb.NewStoreWithDB(db, cfHandle)
 			defer versionDB.Close()
 
-			if endVersion == 0 {
-				latestVersion, err := versionDB.GetLatestVersion()
-				if err != nil {
-					return err
-				}
-				endVersion = latestVersion + 1
-				fmt.Println("end version not specified, default to latest version + 1,", endVersion)
-			}
-			if endVersion <= startVersion {
-				return fmt.Errorf("invalid version range: %d >= %d", startVersion, endVersion)
+			out := cmd.OutOrStdout()
+			versions, err = versions.resolve(out, versionDB.GetLatestVersion)
+			if err != nil {
+				return err
 			}
 
 			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
@@ -539,13 +510,13 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			}
 
 			for _, storeKey := range defaultStores {
-				for version := startVersion; version < endVersion; version++ {
-					fmt.Printf("begin dumping versiondb changeset %s at version %d\n", storeKey, version)
+				for version := versions.start; version < versions.end; version++ {
+					fmt.Fprintf(out, "begin dumping versiondb changeset %s at version %d\n", storeKey, version)
 					kvsFile := filepath.Join(outDir, fmt.Sprintf("%s-%d", storeKey, version))
 					if err := dumpVersionDBChangeSet(versionDB, storeKey, version, kvsFile); err != nil {
 						return err
 					}
-					fmt.Printf("finish dumping versiondb changeset %s at version %d\n", storeKey, version)
+					fmt.Fprintf(out, "finish dumping versiondb changeset %s at version %d\n", storeKey, version)
 				}
 			}
 			return nil

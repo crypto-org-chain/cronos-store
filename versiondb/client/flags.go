@@ -1,6 +1,11 @@
 package client
 
-import "github.com/spf13/cobra"
+import (
+	"fmt"
+	"io"
+
+	"github.com/spf13/cobra"
+)
 
 const (
 	IAVLV0 = iota
@@ -43,13 +48,49 @@ func addVersionRangeFlags(cmd *cobra.Command, startUsage, endUsage string) {
 	cmd.Flags().Int64(flagEndVersion, 0, endUsage)
 }
 
-// getVersionRange returns the start and exclusive end versions; an end of 0 means unset.
-func getVersionRange(cmd *cobra.Command) (start, end int64, err error) {
-	if start, err = cmd.Flags().GetInt64(flagStartVersion); err != nil {
-		return 0, 0, err
+// versionRange is the half-open range [start, end); an end of 0 leaves it open.
+type versionRange struct {
+	start, end int64
+}
+
+func parseVersionRange(cmd *cobra.Command) (versionRange, error) {
+	start, err := cmd.Flags().GetInt64(flagStartVersion)
+	if err != nil {
+		return versionRange{}, err
 	}
-	if end, err = cmd.Flags().GetInt64(flagEndVersion); err != nil {
-		return 0, 0, err
+	end, err := cmd.Flags().GetInt64(flagEndVersion)
+	if err != nil {
+		return versionRange{}, err
 	}
-	return start, end, nil
+	if start < 0 {
+		return versionRange{}, fmt.Errorf("invalid start version: %d", start)
+	}
+	if end < 0 {
+		return versionRange{}, fmt.Errorf("invalid end version: %d", end)
+	}
+	return versionRange{start: start, end: end}, nil
+}
+
+// resolve closes an open end at latest+1 and rejects an empty range; latest is called only for an open end.
+func (r versionRange) resolve(out io.Writer, latest func() (int64, error)) (versionRange, error) {
+	if r.end == 0 {
+		v, err := latest()
+		if err != nil {
+			return versionRange{}, err
+		}
+		r.end = v + 1
+		fmt.Fprintln(out, "end version not specified, default to latest version + 1,", r.end)
+	}
+	if r.end <= r.start {
+		return versionRange{}, fmt.Errorf("invalid version range: %d >= %d", r.start, r.end)
+	}
+	return r, nil
+}
+
+func (r versionRange) before(version int64) bool {
+	return version < r.start
+}
+
+func (r versionRange) past(version int64) bool {
+	return r.end > 0 && version >= r.end
 }

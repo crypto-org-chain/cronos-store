@@ -19,7 +19,7 @@ func PrintChangeSetCmd() *cobra.Command {
 				return err
 			}
 
-			startVersion, endVersion, err := getVersionRange(cmd)
+			versions, err := parseVersionRange(cmd)
 			if err != nil {
 				return err
 			}
@@ -29,10 +29,10 @@ func PrintChangeSetCmd() *cobra.Command {
 				if noParseChangeset {
 					// print the version numbers only
 					_, err := IterateVersions(reader, func(version int64) (bool, error) {
-						if version < startVersion {
+						if versions.before(version) {
 							return true, nil
 						}
-						if endVersion > 0 && version >= endVersion {
+						if versions.past(version) {
 							return false, nil
 						}
 
@@ -43,10 +43,10 @@ func PrintChangeSetCmd() *cobra.Command {
 				}
 
 				_, err := IterateChangeSets(reader, func(version int64, changeSet *iavl.ChangeSet) (bool, error) {
-					if version < startVersion {
+					if versions.before(version) {
 						return true, nil
 					}
-					if endVersion > 0 && version >= endVersion {
+					if versions.past(version) {
 						return false, nil
 					}
 					fmt.Fprintf(out, "version: %d\n", version)
