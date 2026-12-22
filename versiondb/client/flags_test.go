@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -130,6 +131,7 @@ func (s *VersionRangeSuite) TestChunks() {
 		versions  versionRange
 		size      int
 		expChunks []versionRange
+		expPanic  bool
 	}{
 		{name: "even split", versions: versionRange{start: 1, end: 5}, size: 2, expChunks: []versionRange{{1, 3}, {3, 5}}},
 		{name: "short last chunk", versions: versionRange{start: 1, end: 6}, size: 2, expChunks: []versionRange{{1, 3}, {3, 5}, {5, 6}}},
@@ -137,11 +139,16 @@ func (s *VersionRangeSuite) TestChunks() {
 		{name: "size beyond the range", versions: versionRange{start: 4, end: 6}, size: 10, expChunks: []versionRange{{4, 6}}},
 		{name: "huge size does not overflow", versions: versionRange{start: 1 << 62, end: 1<<62 + 3}, size: math.MaxInt, expChunks: []versionRange{{1 << 62, 1<<62 + 3}}},
 		{name: "empty range", versions: versionRange{start: 3, end: 3}, size: 2},
+		{name: "zero size panics", versions: versionRange{start: 1, end: 3}, size: 0, expPanic: true},
 	}
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
-			s.Require().Equal(tc.expChunks, tc.versions.chunks(tc.size))
+			if tc.expPanic {
+				s.Require().Panics(func() { tc.versions.chunks(tc.size) })
+				return
+			}
+			s.Require().Equal(tc.expChunks, slices.Collect(tc.versions.chunks(tc.size)))
 		})
 	}
 }

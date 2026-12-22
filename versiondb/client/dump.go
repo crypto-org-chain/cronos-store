@@ -124,7 +124,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 
 				// first split work load into chunks
 				var chunks []chunk
-				for _, c := range (versionRange{start: storeStartVersion, end: versions.end}).chunks(chunkSize) {
+				for c := range (versionRange{start: storeStartVersion, end: versions.end}).chunks(chunkSize) {
 					var taskFiles []string
 					group, _ := pool.GroupContext(context.Background())
 					// then split each chunk according to number of workers, the results will be concatenated into a single chunk file
@@ -254,7 +254,7 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 				fmt.Fprintf(out, "begin store %s from %d to %d\n", store, storeStart, versions.end)
 
 				var chunks []chunk
-				for _, c := range (versionRange{start: storeStart, end: versions.end}).chunks(chunkSize) {
+				for c := range (versionRange{start: storeStart, end: versions.end}).chunks(chunkSize) {
 					taskFile := filepath.Join(outDir, fmt.Sprintf("tmp-%s-%d.snappy", store, c.start))
 					if err := dumpRangeBlocksMemiavl(taskFile, tree, Range{Start: c.start, End: c.end}); err != nil {
 						return err
@@ -523,7 +523,7 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			}
 
 			for _, storeKey := range defaultStores {
-				for _, c := range versions.chunks(chunkSize) {
+				for c := range versions.chunks(chunkSize) {
 					if err := dumpVersionDBChunk(out, versionDB, storeKey, c.start, c.end, outDir); err != nil {
 						return err
 					}

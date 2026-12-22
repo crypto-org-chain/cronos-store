@@ -253,6 +253,9 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 		}
 		s.Require().NoError(store.Flush())
 		s.Require().NoError(store.Close())
+		ssts, err := filepath.Glob(filepath.Join(dir, "*.sst"))
+		s.Require().NoError(err)
+		s.Require().NotEmpty(ssts, "the dump must read flushed SST files")
 	}
 	expDumps := map[string]map[int64][]*iavl.KVPair{
 		testStoreKey: {

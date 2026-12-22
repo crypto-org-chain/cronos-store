@@ -233,6 +233,7 @@ func (s *ReadSuite) TestIterateHistory() {
 				if flush {
 					s.Require().NoError(s.store.Flush())
 				}
+				s.Require().Equal(flush, s.store.db.GetPropertyCF("rocksdb.num-files-at-level0", s.store.cfHandle) != "0")
 				s.store.SetSkipVersionZero(tc.skipVersionZero)
 
 				var got []historyEntry

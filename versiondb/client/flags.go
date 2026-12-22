@@ -3,6 +3,7 @@ package client
 import (
 	"fmt"
 	"io"
+	"iter"
 
 	"github.com/spf13/cobra"
 )
@@ -53,18 +54,23 @@ type versionRange struct {
 	start, end int64
 }
 
-// chunks splits a closed range into consecutive ranges of at most size versions; start+size may overflow, so it is never computed.
-func (r versionRange) chunks(size int) []versionRange {
-	var out []versionRange
-	for start := r.start; start < r.end; {
-		end := r.end
-		if end-start > int64(size) {
-			end = start + int64(size)
-		}
-		out = append(out, versionRange{start: start, end: end})
-		start = end
+// chunks yields consecutive ranges of at most size versions over a closed range; start+size may overflow, so it is never computed.
+func (r versionRange) chunks(size int) iter.Seq[versionRange] {
+	if size < 1 {
+		panic(fmt.Sprintf("chunk size must be at least 1, got %d", size))
 	}
-	return out
+	return func(yield func(versionRange) bool) {
+		for start := r.start; start < r.end; {
+			end := r.end
+			if end-start > int64(size) {
+				end = start + int64(size)
+			}
+			if !yield(versionRange{start: start, end: end}) {
+				return
+			}
+			start = end
+		}
+	}
 }
 
 func getPositiveIntFlag(cmd *cobra.Command, name string) (int, error) {
