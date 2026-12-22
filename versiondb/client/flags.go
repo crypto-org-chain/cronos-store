@@ -51,23 +51,23 @@ func addVersionRangeFlags(cmd *cobra.Command, startUsage, endUsage string) {
 	cmd.Flags().Int64(flagEndVersion, 0, endUsage)
 }
 
-// versionRange is the half-open range [start, end); an end of 0 leaves it open.
-type versionRange struct {
-	start, end int64
+// Range is the half-open range [Start, End); an End of 0 leaves it open until resolved.
+type Range struct {
+	Start, End int64
 }
 
-// chunks yields consecutive ranges of at most size versions; r.end must be resolved. It compares end-start with size so a huge size cannot overflow.
-func (r versionRange) chunks(size int) iter.Seq[versionRange] {
+// chunks yields consecutive ranges of at most size versions; r.End must be resolved. It compares end-start with size so a huge size cannot overflow.
+func (r Range) chunks(size int) iter.Seq[Range] {
 	if size < 1 {
 		panic(fmt.Sprintf("chunk size must be at least 1, got %d", size))
 	}
-	return func(yield func(versionRange) bool) {
-		for start := r.start; start < r.end; {
-			end := r.end
+	return func(yield func(Range) bool) {
+		for start := r.Start; start < r.End; {
+			end := r.End
 			if end-start > int64(size) {
 				end = start + int64(size)
 			}
-			if !yield(versionRange{start: start, end: end}) {
+			if !yield(Range{Start: start, End: end}) {
 				return
 			}
 			start = end
@@ -97,50 +97,50 @@ func getPositiveIntFlag(cmd *cobra.Command, name string) (int, error) {
 	return v, nil
 }
 
-func parseVersionRange(cmd *cobra.Command) (versionRange, error) {
+func parseVersionRange(cmd *cobra.Command) (Range, error) {
 	start, err := cmd.Flags().GetInt64(flagStartVersion)
 	if err != nil {
-		return versionRange{}, err
+		return Range{}, err
 	}
 	end, err := cmd.Flags().GetInt64(flagEndVersion)
 	if err != nil {
-		return versionRange{}, err
+		return Range{}, err
 	}
 	if start < 0 {
-		return versionRange{}, fmt.Errorf("invalid start version: %d", start)
+		return Range{}, fmt.Errorf("invalid start version: %d", start)
 	}
 	if end < 0 {
-		return versionRange{}, fmt.Errorf("invalid end version: %d", end)
+		return Range{}, fmt.Errorf("invalid end version: %d", end)
 	}
-	return versionRange{start: start, end: end}, nil
+	return Range{Start: start, End: end}, nil
 }
 
 // resolve closes an open end at latest+1; latest is called only for an open end.
-func (r versionRange) resolve(out io.Writer, latest func() (int64, error)) (versionRange, error) {
-	if r.end != 0 {
+func (r Range) resolve(out io.Writer, latest func() (int64, error)) (Range, error) {
+	if r.End != 0 {
 		return r, nil
 	}
 	v, err := latest()
 	if err != nil {
-		return versionRange{}, err
+		return Range{}, err
 	}
-	r.end = v + 1
-	fmt.Fprintln(out, "end version not specified, default to latest version + 1,", r.end)
+	r.End = v + 1
+	fmt.Fprintln(out, "end version not specified, default to latest version + 1,", r.End)
 	return r, nil
 }
 
 // checkNonEmpty is for commands where an empty range means a wrong flag, not nothing new to export.
-func (r versionRange) checkNonEmpty() error {
-	if r.end <= r.start {
-		return fmt.Errorf("invalid version range: %d >= %d", r.start, r.end)
+func (r Range) checkNonEmpty() error {
+	if r.End <= r.Start {
+		return fmt.Errorf("invalid version range: %d >= %d", r.Start, r.End)
 	}
 	return nil
 }
 
-func (r versionRange) beforeStart(version int64) bool {
-	return version < r.start
+func (r Range) beforeStart(version int64) bool {
+	return version < r.Start
 }
 
-func (r versionRange) atOrAfterEnd(version int64) bool {
-	return r.end > 0 && version >= r.end
+func (r Range) atOrAfterEnd(version int64) bool {
+	return r.End > 0 && version >= r.End
 }

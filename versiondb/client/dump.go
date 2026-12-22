@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/alitto/pond"
@@ -114,7 +115,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 					fmt.Fprintln(out, "skip empty store")
 					continue
 				}
-				storeStartVersion = max(storeStartVersion, versions.start)
+				storeStartVersion = max(storeStartVersion, versions.Start)
 
 				// share the iavl tree between tasks to reuse the node cache
 				iavlTreePool := sync.Pool{
@@ -126,11 +127,11 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 
 				// first split work load into chunks
 				var chunks []chunk
-				for c := range (versionRange{start: storeStartVersion, end: versions.end}).chunks(chunkSize) {
+				for c := range (Range{Start: storeStartVersion, End: versions.End}).chunks(chunkSize) {
 					var taskFiles []string
 					group, _ := pool.GroupContext(context.Background())
 					// then split each chunk according to number of workers, the results will be concatenated into a single chunk file
-					for _, workRange := range splitWorkLoad(concurrency, Range{Start: c.start, End: c.end}) {
+					for _, workRange := range splitWorkLoad(concurrency, c) {
 						taskFile := filepath.Join(outDir, fmt.Sprintf("tmp-%s-%d.snappy", store, workRange.Start))
 						group.Submit(func() error {
 							tree := iavlTreePool.Get().(*iavl.ImmutableTree)
@@ -142,7 +143,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 					}
 
 					chunks = append(chunks, chunk{
-						store: store, beginVersion: c.start, taskFiles: taskFiles, taskGroup: group,
+						store: store, beginVersion: c.Start, taskFiles: taskFiles, taskGroup: group,
 					})
 				}
 
@@ -215,7 +216,7 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 				fmt.Fprintln(out, "memiavl wal is empty, nothing to dump")
 				return nil
 			}
-			versions.start = max(versions.start, firstVersion)
+			versions.Start = max(versions.Start, firstVersion)
 			versions, err = versions.resolve(out, func() (int64, error) { return db.Version(), nil })
 			if err != nil {
 				return err
@@ -241,26 +242,26 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 					continue
 				}
 
-				storeStart := versions.start
+				storeStart := versions.Start
 				if v, ok := storeFirstVersions[store]; ok && v > storeStart {
 					storeStart = v
 				}
-				if storeStart >= versions.end {
+				if storeStart >= versions.End {
 					fmt.Fprintf(out, "skip store %s due to empty range\n", store)
 					continue
 				}
 
-				fmt.Fprintf(out, "begin store %s from %d to %d\n", store, storeStart, versions.end)
+				fmt.Fprintf(out, "begin store %s from %d to %d\n", store, storeStart, versions.End)
 
 				var chunks []chunk
-				for c := range (versionRange{start: storeStart, end: versions.end}).chunks(chunkSize) {
-					taskFile := filepath.Join(outDir, fmt.Sprintf("tmp-%s-%d.snappy", store, c.start))
-					if err := dumpRangeBlocksMemiavl(taskFile, tree, Range{Start: c.start, End: c.end}); err != nil {
+				for c := range (Range{Start: storeStart, End: versions.End}).chunks(chunkSize) {
+					taskFile := filepath.Join(outDir, fmt.Sprintf("tmp-%s-%d.snappy", store, c.Start))
+					if err := dumpRangeBlocksMemiavl(taskFile, tree, c); err != nil {
 						return err
 					}
 
 					chunks = append(chunks, chunk{
-						store: store, beginVersion: c.start, taskFiles: []string{taskFile},
+						store: store, beginVersion: c.Start, taskFiles: []string{taskFile},
 					})
 				}
 
@@ -282,22 +283,10 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 	return cmd
 }
 
-// Range represents a range `[start, end)`
-type Range struct {
-	Start, End int64
-}
-
 func splitWorkLoad(workers int, full Range) []Range {
-	var chunks []Range
-	chunkSize := (full.End - full.Start + int64(workers) - 1) / int64(workers)
-	for i := full.Start; i < full.End; i += chunkSize {
-		end := i + chunkSize
-		if end > full.End {
-			end = full.End
-		}
-		chunks = append(chunks, Range{Start: i, End: end})
-	}
-	return chunks
+	size := (full.End - full.Start + int64(workers) - 1) / int64(workers)
+	// an empty range gives size 0, which chunks rejects
+	return slices.Collect(full.chunks(int(max(size, 1))))
 }
 
 func dumpRangeBlocks(outputFile string, tree *iavl.ImmutableTree, blockRange Range) (returnErr error) {
@@ -525,7 +514,7 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 
 			for _, storeKey := range defaultStores {
 				for c := range versions.chunks(versionsPerPass) {
-					if err := dumpVersionDBChunk(out, versionDB, storeKey, c.start, c.end, outDir); err != nil {
+					if err := dumpVersionDBChunk(out, versionDB, storeKey, c, outDir); err != nil {
 						return err
 					}
 				}
@@ -542,10 +531,10 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 	return cmd
 }
 
-// dumpVersionDBChunk writes one file per version in [startVersion, endVersion), empty if nothing was written there.
-func dumpVersionDBChunk(out io.Writer, versionDB tsrocksdb.Store, storeKey string, startVersion, endVersion int64, outDir string) error {
+// dumpVersionDBChunk writes one file per version in r, empty if nothing was written there.
+func dumpVersionDBChunk(out io.Writer, versionDB tsrocksdb.Store, storeKey string, r Range, outDir string) error {
 	writes := make(map[int64][]*iavl.KVPair)
-	if err := versionDB.IterateHistory(storeKey, startVersion, endVersion, func(version int64, pair *iavl.KVPair) error {
+	if err := versionDB.IterateHistory(storeKey, r.Start, r.End, func(version int64, pair *iavl.KVPair) error {
 		if !pair.Delete {
 			writes[version] = append(writes[version], pair)
 		}
@@ -553,7 +542,7 @@ func dumpVersionDBChunk(out io.Writer, versionDB tsrocksdb.Store, storeKey strin
 	}); err != nil {
 		return err
 	}
-	for version := startVersion; version < endVersion; version++ {
+	for version := r.Start; version < r.End; version++ {
 		fmt.Fprintf(out, "begin dumping versiondb changeset %s at version %d\n", storeKey, version)
 		kvsFile := filepath.Join(outDir, fmt.Sprintf("%s-%d", storeKey, version))
 		if err := writeChangeSetFile(kvsFile, version, &iavl.ChangeSet{Pairs: writes[version]}); err != nil {

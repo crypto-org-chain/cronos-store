@@ -595,6 +595,27 @@ func (s *DumpCmdSuite) readDumps(dir string) map[string]map[int64][]*iavl.KVPair
 	return dumps
 }
 
+func (s *DumpCmdSuite) TestSplitWorkLoad() {
+	testCases := []struct {
+		name    string
+		workers int
+		full    Range
+		exp     []Range
+	}{
+		{name: "even split", workers: 2, full: Range{Start: 1, End: 5}, exp: []Range{{1, 3}, {3, 5}}},
+		{name: "size rounds up", workers: 2, full: Range{Start: 1, End: 6}, exp: []Range{{1, 4}, {4, 6}}},
+		{name: "more workers than versions", workers: 8, full: Range{Start: 1, End: 3}, exp: []Range{{1, 2}, {2, 3}}},
+		{name: "empty range has no work", workers: 2, full: Range{Start: 3, End: 3}},
+		{name: "inverted range", workers: 1, full: Range{Start: 5, End: 3}},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.Require().Equal(tc.exp, splitWorkLoad(tc.workers, tc.full))
+		})
+	}
+}
+
 func (s *DumpCmdSuite) TestWriteChangeSetFileMissingDir() {
 	err := writeChangeSetFile(filepath.Join(s.T().TempDir(), "missing", "changeset"), 1, &iavl.ChangeSet{})
 	s.Require().ErrorIs(err, os.ErrNotExist)
