@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"testing"
+	"time"
 
 	"github.com/crypto-org-chain/cronos-store/memiavl"
 	"github.com/linxGnu/grocksdb"
@@ -98,7 +99,8 @@ func (s *SnapshotCmdsSuite) TestSnapshotsClosed() {
 			} else {
 				s.Require().NoError(err)
 			}
-			s.Require().LessOrEqual(s.openFDs(), before, "snapshot files left open")
+			// a failed restore returns while its sorter goroutine may still be closing temp files
+			s.Require().Eventually(func() bool { return s.openFDs() <= before }, 10*time.Second, 10*time.Millisecond, "snapshot files left open")
 		})
 	}
 }
