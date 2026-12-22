@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- [#187](https://github.com/crypto-org-chain/cronos-store/pull/187) fix(versiondb): validate changeset dump flags and read dump-versiondb history in windows
 - [#170](https://github.com/crypto-org-chain/cronos-store/pull/170) fix(versiondb): register range flags in dump-versiondb and open its source read-only
 - [#166](https://github.com/crypto-org-chain/cronos-store/pull/166) perf(versiondb): cut allocations and cgo calls on tsrocksdb reads and writes
 - [#163](https://github.com/crypto-org-chain/cronos-store/pull/163) perf(versiondb): use a native timestamp comparator
