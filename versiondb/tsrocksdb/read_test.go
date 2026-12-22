@@ -222,6 +222,16 @@ func (s *ReadSuite) TestIterateHistory() {
 			expected: []historyEntry{write("a", 2, []byte{11}), write("a", 1, []byte{1})},
 			expErr:   errStop,
 		},
+		{
+			name: "an entry type versiondb never writes is an error",
+			malleate: func() {
+				key, ts := prependStoreKey(testStoreKey, []byte("g")), binary.LittleEndian.AppendUint64(nil, 2)
+				s.Require().NoError(s.store.db.SingleDeleteCFWithTS(defaultWriteOpts, s.store.cfHandle, key, ts))
+			},
+			startVersion: 2, endVersion: 3,
+			expected: []historyEntry{write("a", 2, []byte{11}), remove("b", 2), remove("e", 2), remove("f", 2)},
+			expErr:   errors.New("unexpected entry type 0x7, key: 67, store: " + testStoreKey),
+		},
 		{name: "empty range", startVersion: 2, endVersion: 2, expErr: errors.New("invalid version range [2, 2)")},
 		{name: "negative start", startVersion: -1, endVersion: 2, expErr: errors.New("invalid version range [-1, 2)")},
 	}
