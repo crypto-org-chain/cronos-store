@@ -1,11 +1,17 @@
 package client
 
 import (
+	"crypto/rand"
 	"encoding/binary"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/cosmos/iavl"
+	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
 	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/suite"
 )
 
 func TestSorterItemEncoding(t *testing.T) {
@@ -52,5 +58,83 @@ func TestSorterItemCompare(t *testing.T) {
 			bz2 := encodeSorterItem(tc.version2, tc.pair2)
 			require.Equal(t, tc.result, compareSorterItem(bz1, bz2))
 		})
+	}
+}
+
+type ConvertSingleStoreSuite struct {
+	suite.Suite
+}
+
+func TestConvertSingleStoreSuite(t *testing.T) {
+	suite.Run(t, new(ConvertSingleStoreSuite))
+}
+
+func (s *ConvertSingleStoreSuite) TestConvertSingleStore() {
+	const store = "foo"
+	// incompressible 40 KiB values flush a block per key version; FileSize lags queued blocks, so the split count varies
+	values := make([][]byte, 2)
+	for i := range values {
+		values[i] = make([]byte, 40*1024)
+		_, err := rand.Read(values[i])
+		s.Require().NoError(err)
+	}
+	testCases := []struct {
+		name        string
+		keys        int
+		sstFileSize uint64
+		minFiles    int
+		maxFiles    int
+	}{
+		{"no change sets write no file", 0, 1 << 30, 0, 0},
+		{"small store fits one file", 3, 1 << 30, 1, 1},
+		{"file size limit splits files", 64, 1, 2, 64},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			changeSetDir, sstDir := s.T().TempDir(), s.T().TempDir()
+			if tc.keys > 0 {
+				s.writeChangeSets(changeSetDir, store, tc.keys, values)
+			}
+
+			s.Require().NoError(convertSingleStore(store, changeSetDir, sstDir, tc.sstFileSize, 1<<20))
+
+			files, err := filepath.Glob(filepath.Join(sstDir, "*"+SSTFileExtension))
+			s.Require().NoError(err)
+			s.Require().GreaterOrEqual(len(files), tc.minFiles)
+			s.Require().LessOrEqual(len(files), tc.maxFiles)
+			if tc.keys == 0 {
+				return
+			}
+
+			versionDB, err := tsrocksdb.NewStore(s.T().TempDir())
+			s.Require().NoError(err)
+			defer versionDB.Close()
+			// splitting between versions of one key would make the files overlap and fail ingestion
+			s.Require().NoError(versionDB.IngestExternalFile(files, false))
+			for i := 0; i < tc.keys; i++ {
+				for v, value := range values {
+					version := int64(v + 1)
+					got, err := versionDB.GetAtVersion(store, fmt.Appendf(nil, "k%d", i), &version)
+					s.Require().NoError(err)
+					s.Require().Equal(value, got)
+				}
+			}
+		})
+	}
+}
+
+func (s *ConvertSingleStoreSuite) writeChangeSets(changeSetDir, store string, keys int, values [][]byte) {
+	storeDir := filepath.Join(changeSetDir, store)
+	s.Require().NoError(os.MkdirAll(storeDir, os.ModePerm))
+	fp, err := os.Create(filepath.Join(storeDir, "block-1"))
+	s.Require().NoError(err)
+	defer fp.Close()
+
+	for v, value := range values {
+		cs := &iavl.ChangeSet{}
+		for i := 0; i < keys; i++ {
+			cs.Pairs = append(cs.Pairs, &iavl.KVPair{Key: fmt.Appendf(nil, "k%d", i), Value: value})
+		}
+		s.Require().NoError(WriteChangeSet(fp, int64(v+1), cs))
 	}
 }

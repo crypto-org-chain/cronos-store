@@ -62,6 +62,7 @@ func RestoreVersionDBCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer versionDB.Close()
 
 			ch := make(chan versiondb.ImportEntry, 128)
 			errCh := make(chan error, 1)
