@@ -1,7 +1,6 @@
 package tsrocksdb
 
 import (
-	"encoding/binary"
 	"runtime"
 	"slices"
 
@@ -14,6 +13,7 @@ const (
 )
 
 // NewVersionDBOpts returns the options used for the versiondb column family.
+// Free them only after every db or sst writer that uses them is closed or destroyed; the db keeps a raw pointer to their comparator.
 // FIXME: we don't enable dict compression for SSTFileWriter, because otherwise the file writer won't report correct file size.
 // https://github.com/facebook/rocksdb/issues/11146
 func NewVersionDBOpts(sstFileWriter bool) *grocksdb.Options {
@@ -30,12 +30,16 @@ func NewVersionDBOpts(sstFileWriter bool) *grocksdb.Options {
 
 	// 1G block cache
 	bbto.SetBlockSize(32 * 1024)
-	bbto.SetBlockCache(grocksdb.NewLRUCache(1 << 30))
+	cache := grocksdb.NewLRUCache(1 << 30)
+	bbto.SetBlockCache(cache)
 
 	bbto.SetFilterPolicy(grocksdb.NewRibbonHybridFilterPolicy(9.9, 1))
 	bbto.SetIndexType(grocksdb.KBinarySearchWithFirstKey)
 	bbto.SetOptimizeFiltersForMemory(true)
 	opts.SetBlockBasedTableFactory(bbto)
+	// the table factory keeps its own references to the cache and filter policy, and Options.Destroy never frees these handles
+	bbto.Destroy()
+	cache.Destroy()
 	// improve sst file creation speed: compaction or sst file writer.
 	opts.SetCompressionOptionsParallelThreads(4)
 
@@ -57,25 +61,11 @@ func NewVersionDBOpts(sstFileWriter bool) *grocksdb.Options {
 	return opts
 }
 
-// OpenVersionDB opens versiondb, the default column family is used for metadata,
-// actually key-value pairs are stored on another column family named with "versiondb",
-// which has user-defined timestamp enabled.
-func OpenVersionDB(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
+func newDefaultDBOpts() *grocksdb.Options {
 	opts := grocksdb.NewDefaultOptions()
 	opts.SetCreateIfMissing(true)
 	opts.SetCreateIfMissingColumnFamilies(true)
-	return openVersionDB(dir, opts)
-}
-
-func openVersionDB(dir string, opts *grocksdb.Options) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
-	db, cfHandles, err := grocksdb.OpenDbColumnFamilies(
-		opts, dir, []string{defaultCFName, VersionDBCFName},
-		[]*grocksdb.Options{opts, NewVersionDBOpts(false)},
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-	return db, cfHandles[1], nil
+	return opts
 }
 
 func compactionDBOpts(rateBytesPerSec int64) *grocksdb.Options {
@@ -89,36 +79,21 @@ func compactionDBOpts(rateBytesPerSec int64) *grocksdb.Options {
 	return opts
 }
 
-// OpenVersionDBForReadOnly open versiondb in readonly mode
-func OpenVersionDBForReadOnly(dir string, errorIfWalFileExists bool) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
-	opts := grocksdb.NewDefaultOptions()
-	db, cfHandles, err := grocksdb.OpenDbForReadOnlyColumnFamilies(
-		opts, dir, []string{defaultCFName, VersionDBCFName},
-		[]*grocksdb.Options{opts, NewVersionDBOpts(false)},
-		errorIfWalFileExists,
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-	return db, cfHandles[1], nil
+// SSTFileWriter frees the options it was created with after the writer, which keeps a raw pointer to their comparator.
+type SSTFileWriter struct {
+	*grocksdb.SSTFileWriter
+	envOpts *grocksdb.EnvOptions
+	opts    *grocksdb.Options
 }
 
-// OpenVersionDBAndTrimHistory opens versiondb similar to `OpenVersionDB`,
-// but it also trim the versions newer than target one, can be used for rollback.
-func OpenVersionDBAndTrimHistory(dir string, version int64) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
-	var ts [TimestampSize]byte
-	binary.LittleEndian.PutUint64(ts[:], uint64(version))
+// NewSSTFileWriter takes ownership of opts.
+func NewSSTFileWriter(opts *grocksdb.Options) *SSTFileWriter {
+	envOpts := grocksdb.NewDefaultEnvOptions()
+	return &SSTFileWriter{grocksdb.NewSSTFileWriter(envOpts, opts), envOpts, opts}
+}
 
-	opts := grocksdb.NewDefaultOptions()
-	opts.SetCreateIfMissing(true)
-	opts.SetCreateIfMissingColumnFamilies(true)
-	db, cfHandles, err := grocksdb.OpenDbAndTrimHistory(
-		opts, dir, []string{defaultCFName, VersionDBCFName},
-		[]*grocksdb.Options{opts, NewVersionDBOpts(false)},
-		ts[:],
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-	return db, cfHandles[1], nil
+func (w *SSTFileWriter) Destroy() {
+	w.SSTFileWriter.Destroy()
+	w.opts.Destroy()
+	w.envOpts.Destroy()
 }

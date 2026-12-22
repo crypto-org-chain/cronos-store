@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
-	"github.com/linxGnu/grocksdb"
 	"github.com/spf13/cobra"
 )
 
@@ -20,14 +19,13 @@ func IngestVersionDBSSTCmd() *cobra.Command {
 				return err
 			}
 
-			db, cfHandle, err := tsrocksdb.OpenVersionDB(dbPath)
+			store, err := tsrocksdb.NewStore(dbPath)
 			if err != nil {
 				return err
 			}
+			defer store.Close()
 			if len(args) > 1 {
-				ingestOpts := grocksdb.NewDefaultIngestExternalFileOptions()
-				ingestOpts.SetMoveFiles(moveFiles)
-				if err := db.IngestExternalFileCF(cfHandle, args[1:], ingestOpts); err != nil {
+				if err := store.IngestExternalFile(args[1:], moveFiles); err != nil {
 					return err
 				}
 			}
@@ -38,7 +36,6 @@ func IngestVersionDBSSTCmd() *cobra.Command {
 			}
 			if maxVersion > 0 {
 				// update latest version
-				store := tsrocksdb.NewStoreWithDB(db, cfHandle)
 				latestVersion, err := store.GetLatestVersion()
 				if err != nil {
 					return err
