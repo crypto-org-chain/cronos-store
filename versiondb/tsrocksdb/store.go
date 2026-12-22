@@ -179,12 +179,11 @@ func (s Store) ReverseIteratorAtVersion(storeKey string, start, end []byte, vers
 }
 
 // An internal key ends with an 8-byte trailer after the timestamp: the sequence number, with the entry type in its low byte.
+// The store writes only Put and DeleteCFWithTS, so other types are reported as errors.
 const (
 	internalKeyTrailerSize = 8
 
-	entryTypeDeletion              = 0x0
 	entryTypeValue                 = 0x1
-	entryTypeSingleDeletion        = 0x7
 	entryTypeDeletionWithTimestamp = 0x14
 )
 
@@ -208,7 +207,8 @@ func (s Store) IterateHistory(storeKey string, startVersion, endVersion int64, f
 	it := s.db.NewIteratorCF(readOpts, s.cfHandle)
 	defer it.Close()
 
-	// with iter_start_ts set, keys are internal keys (store prefix | key | ts | trailer), and only the newest rewrite of a key at one version is returned
+	// with iter_start_ts set, keys are internal keys: store prefix | key | ts | trailer
+	// RocksDB returns only the newest rewrite of a key at one version, so no dedupe is needed
 	minLen := len(lower) + TimestampSize + internalKeyTrailerSize
 	for it.SeekToFirst(); it.Valid(); it.Next() {
 		ikey := it.KeySlice().Data()
@@ -226,7 +226,7 @@ func (s Store) IterateHistory(storeKey string, startVersion, endVersion int64, f
 		switch entryType := ikey[trailerStart]; entryType {
 		case entryTypeValue:
 			pair.Value = copyBytes(it.ValueSlice().Data())
-		case entryTypeDeletion, entryTypeSingleDeletion, entryTypeDeletionWithTimestamp:
+		case entryTypeDeletionWithTimestamp:
 			pair.Delete = true
 		default:
 			return fmt.Errorf("unexpected entry type %#x, key: %X, store: %s", entryType, pair.Key, storeKey)

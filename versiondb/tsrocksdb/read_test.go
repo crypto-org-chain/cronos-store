@@ -3,6 +3,7 @@ package tsrocksdb
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/cosmos/iavl"
@@ -223,29 +224,34 @@ func (s *ReadSuite) TestIterateHistory() {
 		{name: "negative start", startVersion: -1, endVersion: 2, expErr: errors.New("invalid version range [-1, 2)")},
 	}
 	for _, tc := range testCases {
-		s.Run(tc.name, func() {
-			s.SetupTest()
-			if tc.malleate != nil {
-				tc.malleate()
-			}
-			s.store.SetSkipVersionZero(tc.skipVersionZero)
-
-			var got []historyEntry
-			err := s.store.IterateHistory(testStoreKey, tc.startVersion, tc.endVersion, func(version int64, pair *iavl.KVPair) error {
-				got = append(got, historyEntry{version, pair})
-				if len(got) == tc.stopAfter {
-					return errStop
+		for _, flush := range []bool{false, true} {
+			s.Run(fmt.Sprintf("%s, flush %t", tc.name, flush), func() {
+				s.SetupTest()
+				if tc.malleate != nil {
+					tc.malleate()
 				}
-				return nil
+				if flush {
+					s.Require().NoError(s.store.Flush())
+				}
+				s.store.SetSkipVersionZero(tc.skipVersionZero)
+
+				var got []historyEntry
+				err := s.store.IterateHistory(testStoreKey, tc.startVersion, tc.endVersion, func(version int64, pair *iavl.KVPair) error {
+					got = append(got, historyEntry{version, pair})
+					if len(got) == tc.stopAfter {
+						return errStop
+					}
+					return nil
+				})
+				s.Require().Equal(tc.expected, got)
+				if tc.expErr != nil {
+					s.Require().EqualError(err, tc.expErr.Error())
+					return
+				}
+				s.Require().NoError(err)
+				s.Require().Equal(writesByScan(s.T(), s.store, testStoreKey, tc.startVersion, tc.endVersion), writesByVersion(got))
 			})
-			s.Require().Equal(tc.expected, got)
-			if tc.expErr != nil {
-				s.Require().EqualError(err, tc.expErr.Error())
-				return
-			}
-			s.Require().NoError(err)
-			s.Require().Equal(writesByScan(s.T(), s.store, testStoreKey, tc.startVersion, tc.endVersion), writesByVersion(got))
-		})
+		}
 	}
 }
 

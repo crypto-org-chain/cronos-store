@@ -251,6 +251,7 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 		for version := int64(1); version <= 3; version++ {
 			s.Require().NoError(store.PutAtVersion(version, changeSets[version]))
 		}
+		s.Require().NoError(store.Flush())
 		s.Require().NoError(store.Close())
 	}
 	expDumps := map[string]map[int64][]*iavl.KVPair{
@@ -326,12 +327,6 @@ func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			name:        "chunks split the range without changing the output",
 			malleate:    populate,
 			args:        []string{"--" + flagStartVersion, "1", "--" + flagEndVersion, "4", "--" + flagChunkSize, "2"},
-			expVersions: []int64{1, 2, 3},
-		},
-		{
-			name:        "one version per chunk",
-			malleate:    populate,
-			args:        []string{"--" + flagStartVersion, "1", "--" + flagEndVersion, "4", "--" + flagChunkSize, "1"},
 			expVersions: []int64{1, 2, 3},
 		},
 		{

@@ -53,6 +53,20 @@ type versionRange struct {
 	start, end int64
 }
 
+// chunks splits a closed range into consecutive ranges of at most size versions; start+size may overflow, so it is never computed.
+func (r versionRange) chunks(size int) []versionRange {
+	var out []versionRange
+	for start := r.start; start < r.end; {
+		end := r.end
+		if end-start > int64(size) {
+			end = start + int64(size)
+		}
+		out = append(out, versionRange{start: start, end: end})
+		start = end
+	}
+	return out
+}
+
 func getPositiveIntFlag(cmd *cobra.Command, name string) (int, error) {
 	v, err := cmd.Flags().GetInt(name)
 	if err != nil {

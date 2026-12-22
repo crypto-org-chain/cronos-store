@@ -124,13 +124,11 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 
 				// first split work load into chunks
 				var chunks []chunk
-				for i := storeStartVersion; i < versions.end; i += int64(chunkSize) {
-					end := min(i+int64(chunkSize), versions.end)
-
+				for _, c := range (versionRange{start: storeStartVersion, end: versions.end}).chunks(chunkSize) {
 					var taskFiles []string
 					group, _ := pool.GroupContext(context.Background())
 					// then split each chunk according to number of workers, the results will be concatenated into a single chunk file
-					for _, workRange := range splitWorkLoad(concurrency, Range{Start: i, End: end}) {
+					for _, workRange := range splitWorkLoad(concurrency, Range{Start: c.start, End: c.end}) {
 						taskFile := filepath.Join(outDir, fmt.Sprintf("tmp-%s-%d.snappy", store, workRange.Start))
 						group.Submit(func() error {
 							tree := iavlTreePool.Get().(*iavl.ImmutableTree)
@@ -142,7 +140,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 					}
 
 					chunks = append(chunks, chunk{
-						store: store, beginVersion: i, taskFiles: taskFiles, taskGroup: group,
+						store: store, beginVersion: c.start, taskFiles: taskFiles, taskGroup: group,
 					})
 				}
 
@@ -256,16 +254,14 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 				fmt.Fprintf(out, "begin store %s from %d to %d\n", store, storeStart, versions.end)
 
 				var chunks []chunk
-				for i := storeStart; i < versions.end; i += int64(chunkSize) {
-					end := min(i+int64(chunkSize), versions.end)
-
-					taskFile := filepath.Join(outDir, fmt.Sprintf("tmp-%s-%d.snappy", store, i))
-					if err := dumpRangeBlocksMemiavl(taskFile, tree, Range{Start: i, End: end}); err != nil {
+				for _, c := range (versionRange{start: storeStart, end: versions.end}).chunks(chunkSize) {
+					taskFile := filepath.Join(outDir, fmt.Sprintf("tmp-%s-%d.snappy", store, c.start))
+					if err := dumpRangeBlocksMemiavl(taskFile, tree, Range{Start: c.start, End: c.end}); err != nil {
 						return err
 					}
 
 					chunks = append(chunks, chunk{
-						store: store, beginVersion: i, taskFiles: []string{taskFile},
+						store: store, beginVersion: c.start, taskFiles: []string{taskFile},
 					})
 				}
 
@@ -527,15 +523,10 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			}
 
 			for _, storeKey := range defaultStores {
-				for chunkStart := versions.start; chunkStart < versions.end; {
-					chunkEnd := versions.end
-					if chunkEnd-chunkStart > int64(chunkSize) {
-						chunkEnd = chunkStart + int64(chunkSize)
-					}
-					if err := dumpVersionDBChunk(out, versionDB, storeKey, chunkStart, chunkEnd, outDir); err != nil {
+				for _, c := range versions.chunks(chunkSize) {
+					if err := dumpVersionDBChunk(out, versionDB, storeKey, c.start, c.end, outDir); err != nil {
 						return err
 					}
-					chunkStart = chunkEnd
 				}
 			}
 			return nil
