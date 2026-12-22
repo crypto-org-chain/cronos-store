@@ -71,20 +71,25 @@ func parseVersionRange(cmd *cobra.Command) (versionRange, error) {
 	return versionRange{start: start, end: end}, nil
 }
 
-// resolve closes an open end at latest+1 and rejects an empty range; latest is called only for an open end.
+// resolve closes an open end at latest+1; latest is called only for an open end.
 func (r versionRange) resolve(out io.Writer, latest func() (int64, error)) (versionRange, error) {
-	if r.end == 0 {
-		v, err := latest()
-		if err != nil {
-			return versionRange{}, err
-		}
-		r.end = v + 1
-		fmt.Fprintln(out, "end version not specified, default to latest version + 1,", r.end)
+	if r.end != 0 {
+		return r, nil
 	}
-	if r.end <= r.start {
-		return versionRange{}, fmt.Errorf("invalid version range: %d >= %d", r.start, r.end)
+	v, err := latest()
+	if err != nil {
+		return versionRange{}, err
 	}
+	r.end = v + 1
+	fmt.Fprintln(out, "end version not specified, default to latest version + 1,", r.end)
 	return r, nil
+}
+
+func (r versionRange) checkNonEmpty() error {
+	if r.end <= r.start {
+		return fmt.Errorf("invalid version range: %d >= %d", r.start, r.end)
+	}
+	return nil
 }
 
 func (r versionRange) before(version int64) bool {

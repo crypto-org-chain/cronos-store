@@ -55,10 +55,7 @@ func NewStore(dir string) (Store, error) {
 	if err != nil {
 		return Store{}, err
 	}
-	return Store{
-		db:       db,
-		cfHandle: cfHandle,
-	}, nil
+	return NewStoreWithDB(db, cfHandle), nil
 }
 
 // NewReadOnlyStore opens an existing versiondb without creating it; writes through the store fail.
@@ -159,7 +156,7 @@ func (s Store) HasAtVersion(storeKey string, key []byte, version *int64) (bool, 
 
 // GetLatestVersion returns the latest version stored in plain state,
 // it's committed after the changesets, so the data for this version is guaranteed to be persisted.
-// returns -1 if the key don't exists.
+// returns 0 if the key doesn't exist.
 func (s Store) GetLatestVersion() (int64, error) {
 	bz, err := s.db.GetBytes(defaultReadOpts, []byte(latestVersionKey))
 	if err != nil {

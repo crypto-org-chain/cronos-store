@@ -78,7 +78,8 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
-			versions, err = versions.resolve(cmd.OutOrStdout(), func() (int64, error) {
+			out := cmd.OutOrStdout()
+			versions, err = versions.resolve(out, func() (int64, error) {
 				// use the latest version of the first store for all stores
 				prefix := []byte(fmt.Sprintf(tsrocksdb.StorePrefixTpl, stores[0]))
 				return iavl.NewMutableTree(iavldb.NewWrapper(dbm.NewPrefixDB(db, prefix)), 0, true, log.NewNopLogger()).LoadVersion(0)
@@ -93,7 +94,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 
 			// we handle multiple stores sequentially, because different stores don't share much in db, handle concurrently reduces cache efficiency.
 			for _, store := range stores {
-				fmt.Println("begin store", store)
+				fmt.Fprintln(out, "begin store", store)
 
 				// find the first version in the db, reading raw db because no public api for it.
 				prefix := []byte(fmt.Sprintf(tsrocksdb.StorePrefixTpl, store))
@@ -103,7 +104,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 				}
 				if storeStartVersion == 0 {
 					// store not exists
-					fmt.Println("skip empty store")
+					fmt.Fprintln(out, "skip empty store")
 					continue
 				}
 				storeStartVersion = max(storeStartVersion, versions.start)
@@ -208,17 +209,21 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 			}
 			defer db.Close()
 
+			out := cmd.OutOrStdout()
 			firstVersion, err := db.FirstVersion()
 			if err != nil {
 				return err
 			}
 			if firstVersion == 0 {
-				fmt.Println("memiavl wal is empty, nothing to dump")
+				fmt.Fprintln(out, "memiavl wal is empty, nothing to dump")
 				return nil
 			}
 			versions.start = max(versions.start, firstVersion)
-			versions, err = versions.resolve(cmd.OutOrStdout(), func() (int64, error) { return db.Version(), nil })
+			versions, err = versions.resolve(out, func() (int64, error) { return db.Version(), nil })
 			if err != nil {
+				return err
+			}
+			if err := versions.checkNonEmpty(); err != nil {
 				return err
 			}
 
@@ -230,7 +235,7 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 			for _, store := range stores {
 				tree := db.TreeByName(store)
 				if tree == nil {
-					fmt.Println("skip unknown store", store)
+					fmt.Fprintln(out, "skip unknown store", store)
 					continue
 				}
 
@@ -239,11 +244,11 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 					storeStart = v
 				}
 				if storeStart >= versions.end {
-					fmt.Printf("skip store %s due to empty range\n", store)
+					fmt.Fprintf(out, "skip store %s due to empty range\n", store)
 					continue
 				}
 
-				fmt.Printf("begin store %s from %d to %d\n", store, storeStart, versions.end)
+				fmt.Fprintf(out, "begin store %s from %d to %d\n", store, storeStart, versions.end)
 
 				var chunks []chunk
 				for i := storeStart; i < versions.end; i += int64(chunkSize) {
@@ -502,6 +507,9 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			out := cmd.OutOrStdout()
 			versions, err = versions.resolve(out, versionDB.GetLatestVersion)
 			if err != nil {
+				return err
+			}
+			if err := versions.checkNonEmpty(); err != nil {
 				return err
 			}
 

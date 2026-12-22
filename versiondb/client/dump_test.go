@@ -2,16 +2,26 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	dbm "github.com/cosmos/cosmos-db"
 	"github.com/cosmos/iavl"
+	iavldb "github.com/cosmos/iavl/db"
+	"github.com/crypto-org-chain/cronos-store/memiavl"
 	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/suite"
 
+	log "cosmossdk.io/log/v2"
+
+	"github.com/cosmos/cosmos-sdk/client/flags"
+	"github.com/cosmos/cosmos-sdk/server"
 	"github.com/cosmos/cosmos-sdk/store/v2/types"
 )
 
@@ -20,15 +30,171 @@ const (
 	errMsgInvalidVersionRange = "invalid version range"
 )
 
-type DumpVersionDBChangeSetCmdSuite struct {
+type DumpCmdSuite struct {
 	suite.Suite
 }
 
-func TestDumpVersionDBChangeSetCmdSuite(t *testing.T) {
-	suite.Run(t, new(DumpVersionDBChangeSetCmdSuite))
+func TestDumpCmdSuite(t *testing.T) {
+	suite.Run(t, new(DumpCmdSuite))
 }
 
-func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
+func (s *DumpCmdSuite) TestDumpChangeSetCmd() {
+	db := dbm.NewMemDB()
+	tree := iavl.NewMutableTree(iavldb.NewWrapper(dbm.NewPrefixDB(db, []byte(fmt.Sprintf(tsrocksdb.StorePrefixTpl, testStoreKey)))), 0, true, log.NewNopLogger())
+	for _, pair := range [][2]string{{"a", "a1"}, {"b", "b2"}, {"a", "a3"}} {
+		_, err := tree.Set([]byte(pair[0]), []byte(pair[1]))
+		s.Require().NoError(err)
+		_, _, err = tree.SaveVersion()
+		s.Require().NoError(err)
+	}
+	opts := Options{
+		DefaultStores:  []string{testStoreKey, testOtherStoreKey},
+		OpenReadOnlyDB: func(string, dbm.BackendType) (dbm.DB, error) { return db, nil },
+	}
+	const storeLines = "begin store " + testStoreKey + "\nbegin store " + testOtherStoreKey + "\nskip empty store\n"
+
+	testCases := []struct {
+		name      string
+		args      []string
+		expFiles  map[string]map[int64][]*iavl.KVPair
+		expOutput string
+		expErrMsg string
+	}{
+		{
+			name: "end defaults to the latest version",
+			expFiles: map[string]map[int64][]*iavl.KVPair{
+				testStoreKey + "/block-1": {
+					1: {{Key: []byte("a"), Value: []byte("a1")}},
+					2: {{Key: []byte("b"), Value: []byte("b2")}},
+					3: {{Key: []byte("a"), Value: []byte("a3")}},
+				},
+			},
+			expOutput: "end version not specified, default to latest version + 1, 4\n" + storeLines,
+		},
+		{
+			name: "explicit range excludes the end version",
+			args: []string{"--" + flagStartVersion, "2", "--" + flagEndVersion, "3"},
+			expFiles: map[string]map[int64][]*iavl.KVPair{
+				testStoreKey + "/block-2": {2: {{Key: []byte("b"), Value: []byte("b2")}}},
+			},
+			expOutput: storeLines,
+		},
+		{
+			name:      "empty range at the tip dumps nothing",
+			args:      []string{"--" + flagStartVersion, "4"},
+			expFiles:  map[string]map[int64][]*iavl.KVPair{},
+			expOutput: "end version not specified, default to latest version + 1, 4\n" + storeLines,
+		},
+		{
+			name:      "negative start version",
+			args:      []string{"--" + flagStartVersion, "-2"},
+			expErrMsg: "invalid start version: -2",
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			outDir := filepath.Join(s.T().TempDir(), "out")
+			args := append([]string{outDir, "--" + flagConcurrency, "1", "--" + flagZlibLevel, "0"}, tc.args...)
+			out, err := s.execute(DumpChangeSetCmd(opts), "", args)
+			if tc.expErrMsg != "" {
+				s.Require().EqualError(err, tc.expErrMsg)
+				return
+			}
+			s.Require().NoError(err)
+			s.Require().Equal(tc.expFiles, s.readDumps(outDir))
+			s.Require().Equal(tc.expOutput, out)
+		})
+	}
+}
+
+func (s *DumpCmdSuite) TestDumpMemiavlChangeSetCmd() {
+	const chainID = "test_chain"
+	home := s.T().TempDir()
+	db, err := memiavl.Load(filepath.Join(home, "data", "memiavl.db"), memiavl.Options{
+		CreateIfMissing: true,
+		InitialStores:   []string{testStoreKey, testOtherStoreKey},
+	}, chainID)
+	s.Require().NoError(err)
+	for _, changeSets := range [][]*memiavl.NamedChangeSet{
+		{{Name: testStoreKey, Changeset: memiavl.ChangeSet{Pairs: []*memiavl.KVPair{{Key: []byte("a"), Value: []byte("a1")}}}}},
+		{{Name: testOtherStoreKey, Changeset: memiavl.ChangeSet{Pairs: []*memiavl.KVPair{{Key: []byte("x"), Value: []byte("x2")}}}}},
+		{{Name: testStoreKey, Changeset: memiavl.ChangeSet{Pairs: []*memiavl.KVPair{{Key: []byte("a"), Value: []byte("a3")}}}}},
+	} {
+		s.Require().NoError(db.ApplyChangeSets(changeSets))
+		_, err := db.Commit()
+		s.Require().NoError(err)
+	}
+	s.Require().NoError(db.Close())
+
+	testCases := []struct {
+		name      string
+		args      []string
+		expFiles  map[string]map[int64][]*iavl.KVPair
+		expOutput string
+		expErrMsg string
+	}{
+		{
+			name: "start defaults to the first version of each store",
+			expFiles: map[string]map[int64][]*iavl.KVPair{
+				testStoreKey + "/block-1": {
+					1: {{Key: []byte("a"), Value: []byte("a1")}},
+					2: nil,
+					3: {{Key: []byte("a"), Value: []byte("a3")}},
+				},
+				testOtherStoreKey + "/block-2": {
+					2: {{Key: []byte("x"), Value: []byte("x2")}},
+					3: nil,
+				},
+			},
+			expOutput: "end version not specified, default to latest version + 1, 4\n" +
+				"begin store " + testStoreKey + " from 1 to 4\n" +
+				"begin store " + testOtherStoreKey + " from 2 to 4\n",
+		},
+		{
+			name: "explicit range starts at the given version",
+			args: []string{"--" + flagStartVersion, "2", "--" + flagEndVersion, "3"},
+			expFiles: map[string]map[int64][]*iavl.KVPair{
+				testStoreKey + "/block-2":      {2: nil},
+				testOtherStoreKey + "/block-2": {2: {{Key: []byte("x"), Value: []byte("x2")}}},
+			},
+			expOutput: "begin store " + testStoreKey + " from 2 to 3\n" +
+				"begin store " + testOtherStoreKey + " from 2 to 3\n",
+		},
+		{
+			name:      "range ending at the first wal version is empty",
+			args:      []string{"--" + flagEndVersion, "1"},
+			expErrMsg: "invalid version range: 1 >= 1",
+		},
+		{
+			name:      "start beyond the latest version",
+			args:      []string{"--" + flagStartVersion, "4"},
+			expErrMsg: "invalid version range: 4 >= 4",
+		},
+		{
+			name:      "negative end version",
+			args:      []string{"--" + flagEndVersion, "-3"},
+			expErrMsg: "invalid end version: -3",
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			outDir := filepath.Join(s.T().TempDir(), "out")
+			args := append([]string{outDir, "--" + flagChainId, chainID, "--" + flagZlibLevel, "0"}, tc.args...)
+			out, err := s.execute(DumpMemiavlChangeSetCmd(Options{DefaultStores: []string{testStoreKey, testOtherStoreKey}}), home, args)
+			if tc.expErrMsg != "" {
+				s.Require().EqualError(err, tc.expErrMsg)
+				return
+			}
+			s.Require().NoError(err)
+			s.Require().Equal(tc.expFiles, s.readDumps(outDir))
+			s.Require().Equal(tc.expOutput, out)
+		})
+	}
+}
+
+func (s *DumpCmdSuite) TestDumpVersionDBChangeSetCmd() {
 	changeSets := map[int64][]*types.StoreKVPair{
 		1: {{StoreKey: testStoreKey, Key: []byte("a"), Value: []byte("a1")}},
 		2: {
@@ -125,11 +291,7 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 			_, statErr := os.Stat(dir)
 			dbExisted := statErr == nil
 
-			var out bytes.Buffer
-			cmd := DumpVersionDBChangeSetCmd([]string{testStoreKey, testOtherStoreKey})
-			cmd.SetOut(&out)
-			cmd.SetArgs(append([]string{dir, outDir}, tc.args...))
-			err := cmd.Execute()
+			out, err := s.execute(DumpVersionDBChangeSetCmd([]string{testStoreKey, testOtherStoreKey}), "", append([]string{dir, outDir}, tc.args...))
 			if tc.expErrMsg != "" {
 				s.Require().ErrorContains(err, tc.expErrMsg)
 				s.Require().NoDirExists(outDir)
@@ -141,44 +303,50 @@ func (s *DumpVersionDBChangeSetCmdSuite) TestDumpVersionDBChangeSetCmd() {
 
 			var expOut strings.Builder
 			expOut.WriteString(tc.expOutput)
-			var expFiles []string
+			expFiles := make(map[string]map[int64][]*iavl.KVPair)
 			for _, storeKey := range []string{testStoreKey, testOtherStoreKey} {
 				for _, version := range tc.expVersions {
-					name := fmt.Sprintf("%s-%d", storeKey, version)
-					expFiles = append(expFiles, name)
+					expFiles[fmt.Sprintf("%s-%d", storeKey, version)] = map[int64][]*iavl.KVPair{version: expDumps[storeKey][version]}
 					fmt.Fprintf(&expOut, "begin dumping versiondb changeset %s at version %d\n", storeKey, version)
 					fmt.Fprintf(&expOut, "finish dumping versiondb changeset %s at version %d\n", storeKey, version)
-					s.Require().Equal(
-						map[int64][]*iavl.KVPair{version: expDumps[storeKey][version]},
-						s.readDump(filepath.Join(outDir, name)),
-						name,
-					)
 				}
 			}
-			s.Require().ElementsMatch(expFiles, s.listFiles(outDir))
-			s.Require().Equal(expOut.String(), out.String())
+			s.Require().Equal(expFiles, s.readDumps(outDir))
+			s.Require().Equal(expOut.String(), out)
 		})
 	}
 }
 
-func (s *DumpVersionDBChangeSetCmdSuite) readDump(file string) map[int64][]*iavl.KVPair {
-	dump := make(map[int64][]*iavl.KVPair)
-	s.Require().NoError(withChangeSetFile(file, func(reader Reader) error {
-		_, err := IterateChangeSets(reader, func(version int64, changeSet *iavl.ChangeSet) (bool, error) {
-			dump[version] = changeSet.Pairs
-			return true, nil
+func (s *DumpCmdSuite) execute(cmd *cobra.Command, home string, args []string) (string, error) {
+	serverCtx := server.NewDefaultContext()
+	serverCtx.Viper.Set(flags.FlagHome, home)
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs(args)
+	err := cmd.ExecuteContext(context.WithValue(context.Background(), server.ServerContextKey, serverCtx))
+	return out.String(), err
+}
+
+// readDumps maps each changeset file under dir, by relative path, to its pairs by version.
+func (s *DumpCmdSuite) readDumps(dir string) map[string]map[int64][]*iavl.KVPair {
+	dumps := make(map[string]map[int64][]*iavl.KVPair)
+	s.Require().NoError(filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		name, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		dump := make(map[int64][]*iavl.KVPair)
+		dumps[name] = dump
+		return withChangeSetFile(path, func(reader Reader) error {
+			_, err := IterateChangeSets(reader, func(version int64, changeSet *iavl.ChangeSet) (bool, error) {
+				dump[version] = changeSet.Pairs
+				return true, nil
+			})
+			return err
 		})
-		return err
 	}))
-	return dump
-}
-
-func (s *DumpVersionDBChangeSetCmdSuite) listFiles(dir string) []string {
-	entries, err := os.ReadDir(dir)
-	s.Require().NoError(err)
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		names = append(names, entry.Name())
-	}
-	return names
+	return dumps
 }

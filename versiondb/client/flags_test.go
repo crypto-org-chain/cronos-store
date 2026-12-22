@@ -56,7 +56,6 @@ func (s *VersionRangeSuite) TestResolve() {
 		exp       versionRange
 		expOutput string
 		expErr    error
-		expErrMsg string
 	}{
 		{
 			name:      "open end defaults to latest + 1",
@@ -78,15 +77,11 @@ func (s *VersionRangeSuite) TestResolve() {
 			expErr:   errLatest,
 		},
 		{
-			name:      "explicit empty range",
-			versions:  versionRange{start: 3, end: 3},
-			expErrMsg: "invalid version range: 3 >= 3",
-		},
-		{
-			name:      "start beyond latest",
+			name:      "start beyond latest resolves to an empty range",
 			versions:  versionRange{start: 6},
 			latest:    func() (int64, error) { return 4, nil },
-			expErrMsg: "invalid version range: 6 >= 5",
+			exp:       versionRange{start: 6, end: 5},
+			expOutput: "end version not specified, default to latest version + 1, 5\n",
 		},
 	}
 
@@ -94,16 +89,36 @@ func (s *VersionRangeSuite) TestResolve() {
 		s.Run(tc.name, func() {
 			var out bytes.Buffer
 			versions, err := tc.versions.resolve(&out, tc.latest)
-			switch {
-			case tc.expErr != nil:
+			if tc.expErr != nil {
 				s.Require().ErrorIs(err, tc.expErr)
-			case tc.expErrMsg != "":
-				s.Require().EqualError(err, tc.expErrMsg)
-			default:
-				s.Require().NoError(err)
-				s.Require().Equal(tc.exp, versions)
-				s.Require().Equal(tc.expOutput, out.String())
+				return
 			}
+			s.Require().NoError(err)
+			s.Require().Equal(tc.exp, versions)
+			s.Require().Equal(tc.expOutput, out.String())
+		})
+	}
+}
+
+func (s *VersionRangeSuite) TestCheckNonEmpty() {
+	testCases := []struct {
+		name      string
+		versions  versionRange
+		expErrMsg string
+	}{
+		{name: "non-empty", versions: versionRange{start: 2, end: 3}},
+		{name: "start equals end", versions: versionRange{start: 3, end: 3}, expErrMsg: "invalid version range: 3 >= 3"},
+		{name: "start beyond end", versions: versionRange{start: 6, end: 5}, expErrMsg: "invalid version range: 6 >= 5"},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			err := tc.versions.checkNonEmpty()
+			if tc.expErrMsg != "" {
+				s.Require().EqualError(err, tc.expErrMsg)
+				return
+			}
+			s.Require().NoError(err)
 		})
 	}
 }
