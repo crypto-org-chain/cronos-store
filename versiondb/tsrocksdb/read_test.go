@@ -226,7 +226,7 @@ func (s *ReadSuite) TestIterateHistory() {
 		{
 			name: "an entry type versiondb never writes is an error",
 			malleate: func() {
-				key, ts := prependStoreKey(testStoreKey, []byte("g")), binary.LittleEndian.AppendUint64(nil, 2)
+				key, ts := prependStoreKey(testStoreKey, []byte("g")), encodeTS(2)
 				s.Require().NoError(s.store.db.SingleDeleteCFWithTS(defaultWriteOpts, s.store.cfHandle, key, ts))
 			},
 			startVersion: 2, endVersion: 3,

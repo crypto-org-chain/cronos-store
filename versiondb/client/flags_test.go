@@ -163,28 +163,6 @@ func (s *FlagsSuite) TestChunks() {
 	}
 }
 
-func (s *FlagsSuite) TestBounds() {
-	testCases := []struct {
-		name            string
-		versions        Range
-		version         int64
-		expBeforeStart  bool
-		expAtOrAfterEnd bool
-	}{
-		{name: "below start", versions: Range{Start: 2, End: 4}, version: 1, expBeforeStart: true},
-		{name: "start is inclusive", versions: Range{Start: 2, End: 4}, version: 2},
-		{name: "end is exclusive", versions: Range{Start: 2, End: 4}, version: 4, expAtOrAfterEnd: true},
-		{name: "open end has no end", versions: Range{Start: 2}, version: 1 << 40},
-	}
-
-	for _, tc := range testCases {
-		s.Run(tc.name, func() {
-			s.Require().Equal(tc.expBeforeStart, tc.versions.beforeStart(tc.version))
-			s.Require().Equal(tc.expAtOrAfterEnd, tc.versions.atOrAfterEnd(tc.version))
-		})
-	}
-}
-
 func (s *FlagsSuite) TestGetZlibLevelFlag() {
 	testCases := []struct {
 		name      string

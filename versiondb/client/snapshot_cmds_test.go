@@ -107,7 +107,11 @@ func (s *SnapshotCmdsSuite) TestSnapshotsClosed() {
 
 // openFDs counts this process's open file descriptors; a snapshot keeps its mmapped files open until closed.
 func (s *SnapshotCmdsSuite) openFDs() int {
-	entries, err := os.ReadDir("/dev/fd")
+	dir, err := os.Open("/dev/fd")
 	s.Require().NoError(err)
-	return len(entries)
+	defer dir.Close()
+	// names only: os.ReadDir also stats each entry on macOS and fails if one closes meanwhile
+	names, err := dir.Readdirnames(-1)
+	s.Require().NoError(err)
+	return len(names)
 }

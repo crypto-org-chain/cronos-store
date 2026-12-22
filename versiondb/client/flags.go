@@ -129,18 +129,9 @@ func (r Range) resolve(out io.Writer, latest func() (int64, error)) (Range, erro
 	return r, nil
 }
 
-// checkNonEmpty is for commands where an empty range means a wrong flag, not nothing new to export.
 func (r Range) checkNonEmpty() error {
 	if r.End <= r.Start {
 		return fmt.Errorf("invalid version range: %d >= %d", r.Start, r.End)
 	}
 	return nil
-}
-
-func (r Range) beforeStart(version int64) bool {
-	return version < r.Start
-}
-
-func (r Range) atOrAfterEnd(version int64) bool {
-	return r.End > 0 && version >= r.End
 }
