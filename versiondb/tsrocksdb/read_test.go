@@ -372,16 +372,15 @@ func (s *ReadSuite) TestStoreKeyEncoding() {
 // Without a block cache each data block is read into a buffer freed when the iterator leaves it,
 // so a value that is not copied gets overwritten by the next block read.
 func TestIterateHistoryCopiesValues(t *testing.T) {
-	cfOpts := NewVersionDBOpts(false)
-	bbto := grocksdb.NewDefaultBlockBasedTableOptions()
-	bbto.SetNoBlockCache(true)
-	cfOpts.SetBlockBasedTableFactory(bbto)
-	bbto.Destroy()
-	store, err := openStore(t.TempDir(), newDefaultDBOpts(), func(opts *grocksdb.Options, dir string, cfNames []string, _ []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
-		return grocksdb.OpenDbColumnFamilies(opts, dir, cfNames, []*grocksdb.Options{opts, cfOpts})
+	store, err := openStore(t.TempDir(), newDefaultDBOpts(), func(opts *grocksdb.Options, dir string, cfNames []string, cfOpts []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
+		bbto := grocksdb.NewDefaultBlockBasedTableOptions()
+		defer bbto.Destroy()
+		bbto.SetNoBlockCache(true)
+		cfOpts[1].SetBlockBasedTableFactory(bbto)
+		return grocksdb.OpenDbColumnFamilies(opts, dir, cfNames, cfOpts)
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()); cfOpts.Destroy() })
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
 
 	const n = 200
 	pairs := make([]*types.StoreKVPair, n)
