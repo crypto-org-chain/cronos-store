@@ -32,6 +32,7 @@ const (
 	errMsgChunkSizeZero       = "invalid --chunk-size: 0, must be at least 1"
 	errMsgReadFailed          = "read failed"
 	errMsgNoStores            = "no stores"
+	errMsgZlibLevelTen        = "invalid --zlib-level: 10, must be between 0 and 9"
 )
 
 type DumpCmdSuite struct {
@@ -439,7 +440,7 @@ func (s *DumpCmdSuite) TestDumpCmdsRejectInvalidFlags() {
 			name:      "dump rejects a zlib level above 9",
 			newCmd:    DumpChangeSetCmd,
 			args:      []string{"--" + flagZlibLevel, "10"},
-			expErrMsg: "invalid --zlib-level: 10, must be between 0 and 9",
+			expErrMsg: errMsgZlibLevelTen,
 		},
 		{
 			name:      "dump rejects a negative zlib level",
@@ -494,7 +495,7 @@ func (s *DumpCmdSuite) TestDumpCmdsRejectInvalidFlags() {
 			name:      "dump-memiavl rejects a zlib level above 9",
 			newCmd:    DumpMemiavlChangeSetCmd,
 			args:      []string{"--" + flagZlibLevel, "10"},
-			expErrMsg: "invalid --zlib-level: 10, must be between 0 and 9",
+			expErrMsg: errMsgZlibLevelTen,
 		},
 		{
 			name:      "dump-memiavl creates no output dir when the db fails to load",

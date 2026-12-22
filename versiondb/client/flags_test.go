@@ -195,7 +195,7 @@ func (s *FlagsSuite) TestGetZlibLevelFlag() {
 		{name: "plain", level: "0"},
 		{name: "fast", level: "1"},
 		{name: "best", level: "9"},
-		{name: "above best", level: "10", expErrMsg: "invalid --zlib-level: 10, must be between 0 and 9"},
+		{name: "above best", level: "10", expErrMsg: errMsgZlibLevelTen},
 	}
 
 	for _, tc := range testCases {
@@ -223,8 +223,8 @@ func (s *FlagsSuite) TestGetStoresOrDefault() {
 		exp           []string
 		expErrMsg     string
 	}{
-		{name: "flag overrides defaults", args: []string{"--" + flagStores, "bank evm"}, defaultStores: []string{"acc"}, exp: []string{"bank", "evm"}},
-		{name: "empty flag uses defaults", defaultStores: []string{"acc"}, exp: []string{"acc"}},
+		{name: "flag overrides defaults", args: []string{"--" + flagStores, testStoreKey + " " + testOtherStoreKey}, defaultStores: []string{"acc"}, exp: []string{testStoreKey, testOtherStoreKey}},
+		{name: "empty flag uses defaults", defaultStores: []string{testOtherStoreKey}, exp: []string{testOtherStoreKey}},
 		{name: "empty flag and no defaults", expErrMsg: errMsgNoStores},
 	}
 
