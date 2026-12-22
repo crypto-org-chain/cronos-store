@@ -42,17 +42,17 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
+			versions, err := parseVersionRange(cmd)
+			if err != nil {
+				return err
+			}
+
 			db, err := opts.OpenReadOnlyDB(ctx.Viper.GetString(flags.FlagHome), server.GetAppDBBackend(ctx.Viper))
 			if err != nil {
 				return err
 			}
 
 			cacheSize := cast.ToInt(ctx.Viper.Get(server.FlagIAVLCacheSize))
-
-			versions, err := parseVersionRange(cmd)
-			if err != nil {
-				return err
-			}
 			chunkSize, err := cmd.Flags().GetInt(flagChunkSize)
 			if err != nil {
 				return err
@@ -79,6 +79,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 			}
 
 			out := cmd.OutOrStdout()
+			// no checkNonEmpty: an incremental export at the chain tip is an empty range and must exit 0
 			versions, err = versions.resolve(out, func() (int64, error) {
 				// use the latest version of the first store for all stores
 				prefix := []byte(fmt.Sprintf(tsrocksdb.StorePrefixTpl, stores[0]))
@@ -530,7 +531,7 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 			return nil
 		},
 	}
-	addVersionRangeFlags(cmd, dumpStartVersionUsage, dumpEndVersionUsage)
+	addVersionRangeFlags(cmd, dumpStartVersionUsage+", required", dumpEndVersionUsage)
 	// every version in the range gets a file per store, so an implicit start of 0 would scan the whole chain
 	if err := cmd.MarkFlagRequired(flagStartVersion); err != nil {
 		panic(err)

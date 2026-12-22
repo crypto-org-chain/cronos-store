@@ -127,8 +127,17 @@ func (s *DumpCmdSuite) TestDumpMemiavlChangeSetCmd() {
 	}
 	s.Require().NoError(db.Close())
 
+	emptyHome := s.T().TempDir()
+	emptyDB, err := memiavl.Load(filepath.Join(emptyHome, "data", "memiavl.db"), memiavl.Options{
+		CreateIfMissing: true,
+		InitialStores:   []string{testStoreKey},
+	}, chainID)
+	s.Require().NoError(err)
+	s.Require().NoError(emptyDB.Close())
+
 	testCases := []struct {
 		name      string
+		home      string
 		args      []string
 		expFiles  map[string]map[int64][]*iavl.KVPair
 		expOutput string
@@ -162,6 +171,22 @@ func (s *DumpCmdSuite) TestDumpMemiavlChangeSetCmd() {
 				"begin store " + testOtherStoreKey + " from 2 to 3\n",
 		},
 		{
+			name: "stores missing from the range or the db are skipped",
+			args: []string{"--" + flagEndVersion, "2", "--" + flagStores, testStoreKey + " " + testOtherStoreKey + " unknown"},
+			expFiles: map[string]map[int64][]*iavl.KVPair{
+				testStoreKey + "/block-1": {1: {{Key: []byte("a"), Value: []byte("a1")}}},
+			},
+			expOutput: "begin store " + testStoreKey + " from 1 to 2\n" +
+				"skip store " + testOtherStoreKey + " due to empty range\n" +
+				"skip unknown store unknown\n",
+		},
+		{
+			name:      "empty wal dumps nothing",
+			home:      emptyHome,
+			expFiles:  map[string]map[int64][]*iavl.KVPair{},
+			expOutput: "memiavl wal is empty, nothing to dump\n",
+		},
+		{
 			name:      "range ending at the first wal version is empty",
 			args:      []string{"--" + flagEndVersion, "1"},
 			expErrMsg: "invalid version range: 1 >= 1",
@@ -182,7 +207,11 @@ func (s *DumpCmdSuite) TestDumpMemiavlChangeSetCmd() {
 		s.Run(tc.name, func() {
 			outDir := filepath.Join(s.T().TempDir(), "out")
 			args := append([]string{outDir, "--" + flagChainId, chainID, "--" + flagZlibLevel, "0"}, tc.args...)
-			out, err := s.execute(DumpMemiavlChangeSetCmd(Options{DefaultStores: []string{testStoreKey, testOtherStoreKey}}), home, args)
+			caseHome := home
+			if tc.home != "" {
+				caseHome = tc.home
+			}
+			out, err := s.execute(DumpMemiavlChangeSetCmd(Options{DefaultStores: []string{testStoreKey, testOtherStoreKey}}), caseHome, args)
 			if tc.expErrMsg != "" {
 				s.Require().EqualError(err, tc.expErrMsg)
 				return
