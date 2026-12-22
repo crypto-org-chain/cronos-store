@@ -80,7 +80,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 			defer db.Close()
 
 			out := cmd.OutOrStdout()
-			// no checkNonEmpty: an incremental export at the chain tip is an empty range and must exit 0
+			// no checkNonEmpty: an empty range, such as an incremental export at the chain tip, exports nothing and exits 0
 			versions, err = versions.resolve(out, func() (int64, error) {
 				// use the latest version of the first store for all stores
 				prefix := []byte(fmt.Sprintf(tsrocksdb.StorePrefixTpl, stores[0]))
@@ -482,9 +482,8 @@ func getFirstVersion(db dbm.DB, iavlVersion int) (int64, error) {
 	return 0, itr.Error()
 }
 
-// DumpVersionDBChangeSetCmd only dumps write entries, not deletes.
-// Note: Do not use for restore
-// it is only used for checking data write errors, such as https://github.com/crypto-org-chain/cronos/issues/1683
+// DumpVersionDBChangeSetCmd dumps only writes, since it checks for data write errors such as
+// https://github.com/crypto-org-chain/cronos/issues/1683; without deletes its output can't restore a DB.
 func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "dump-versiondb [dir] [outDir]",

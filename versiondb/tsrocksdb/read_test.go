@@ -1,6 +1,7 @@
 package tsrocksdb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/cosmos/iavl"
 	"github.com/crypto-org-chain/cronos-store/versiondb"
+	"github.com/linxGnu/grocksdb"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -353,5 +355,38 @@ func (s *ReadSuite) TestStoreKeyEncoding() {
 			s.Require().Equal([]byte(tc.expected), prependStoreKey(tc.storeKey, tc.key))
 			s.Require().Equal([]byte("x"+tc.expected), appendStoreKey([]byte("x"), tc.storeKey, tc.key))
 		})
+	}
+}
+
+// Without a block cache each data block is read into a buffer freed when the iterator leaves it,
+// so a value that is not copied gets overwritten by the next block read.
+func TestIterateHistoryCopiesValues(t *testing.T) {
+	cfOpts := NewVersionDBOpts(false)
+	bbto := grocksdb.NewDefaultBlockBasedTableOptions()
+	bbto.SetNoBlockCache(true)
+	cfOpts.SetBlockBasedTableFactory(bbto)
+	bbto.Destroy()
+	store, err := openStore(t.TempDir(), newDefaultDBOpts(), func(opts *grocksdb.Options, dir string, cfNames []string, _ []*grocksdb.Options) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
+		return grocksdb.OpenDbColumnFamilies(opts, dir, cfNames, []*grocksdb.Options{opts, cfOpts})
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()); cfOpts.Destroy() })
+
+	const n = 200
+	pairs := make([]*types.StoreKVPair, n)
+	for i := range pairs {
+		pairs[i] = &types.StoreKVPair{StoreKey: testStoreKey, Key: fmt.Appendf(nil, "k%03d", i), Value: bytes.Repeat([]byte{byte(i)}, 1000)}
+	}
+	require.NoError(t, store.PutAtVersion(1, pairs))
+	require.NoError(t, store.Flush())
+
+	var got [][]byte
+	require.NoError(t, store.IterateHistory(testStoreKey, 1, 2, func(_ int64, pair *iavl.KVPair) error {
+		got = append(got, pair.Value)
+		return nil
+	}))
+	require.Len(t, got, n)
+	for i, value := range got {
+		require.Equal(t, pairs[i].Value, value, "value %d", i)
 	}
 }
