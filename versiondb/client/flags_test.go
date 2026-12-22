@@ -4,21 +4,22 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/suite"
 )
 
-type VersionRangeSuite struct {
+type FlagsSuite struct {
 	suite.Suite
 }
 
-func TestVersionRangeSuite(t *testing.T) {
-	suite.Run(t, new(VersionRangeSuite))
+func TestFlagsSuite(t *testing.T) {
+	suite.Run(t, new(FlagsSuite))
 }
 
-func (s *VersionRangeSuite) TestParseVersionRange() {
+func (s *FlagsSuite) TestParseVersionRange() {
 	testCases := []struct {
 		name      string
 		args      []string
@@ -48,7 +49,7 @@ func (s *VersionRangeSuite) TestParseVersionRange() {
 	}
 }
 
-func (s *VersionRangeSuite) TestResolve() {
+func (s *FlagsSuite) TestResolve() {
 	errLatest := errors.New("latest failed")
 	testCases := []struct {
 		name      string
@@ -101,7 +102,7 @@ func (s *VersionRangeSuite) TestResolve() {
 	}
 }
 
-func (s *VersionRangeSuite) TestCheckNonEmpty() {
+func (s *FlagsSuite) TestCheckNonEmpty() {
 	testCases := []struct {
 		name      string
 		versions  versionRange
@@ -124,7 +125,7 @@ func (s *VersionRangeSuite) TestCheckNonEmpty() {
 	}
 }
 
-func (s *VersionRangeSuite) TestChunks() {
+func (s *FlagsSuite) TestChunks() {
 	testCases := []struct {
 		name      string
 		versions  versionRange
@@ -162,7 +163,7 @@ func (s *VersionRangeSuite) TestChunks() {
 	}
 }
 
-func (s *VersionRangeSuite) TestBounds() {
+func (s *FlagsSuite) TestBounds() {
 	testCases := []struct {
 		name            string
 		versions        versionRange
@@ -180,6 +181,66 @@ func (s *VersionRangeSuite) TestBounds() {
 		s.Run(tc.name, func() {
 			s.Require().Equal(tc.expBeforeStart, tc.versions.beforeStart(tc.version))
 			s.Require().Equal(tc.expAtOrAfterEnd, tc.versions.atOrAfterEnd(tc.version))
+		})
+	}
+}
+
+func (s *FlagsSuite) TestGetZlibLevelFlag() {
+	testCases := []struct {
+		name      string
+		level     string
+		expErrMsg string
+	}{
+		{name: "negative", level: "-1", expErrMsg: "invalid --zlib-level: -1, must be between 0 and 9"},
+		{name: "plain", level: "0"},
+		{name: "fast", level: "1"},
+		{name: "best", level: "9"},
+		{name: "above best", level: "10", expErrMsg: "invalid --zlib-level: 10, must be between 0 and 9"},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			cmd := &cobra.Command{}
+			cmd.Flags().Int(flagZlibLevel, 6, "")
+			s.Require().NoError(cmd.ParseFlags([]string{"--" + flagZlibLevel, tc.level}))
+
+			level, err := getZlibLevelFlag(cmd)
+			if tc.expErrMsg != "" {
+				s.Require().EqualError(err, tc.expErrMsg)
+				return
+			}
+			s.Require().NoError(err)
+			s.Require().Equal(tc.level, strconv.Itoa(level))
+		})
+	}
+}
+
+func (s *FlagsSuite) TestGetStoresOrDefault() {
+	testCases := []struct {
+		name          string
+		args          []string
+		defaultStores []string
+		exp           []string
+		expErrMsg     string
+	}{
+		{name: "flag overrides defaults", args: []string{"--" + flagStores, "bank evm"}, defaultStores: []string{"acc"}, exp: []string{"bank", "evm"}},
+		{name: "empty flag uses defaults", defaultStores: []string{"acc"}, exp: []string{"acc"}},
+		{name: "empty flag and no defaults", expErrMsg: errMsgNoStores},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			cmd := &cobra.Command{}
+			cmd.Flags().String(flagStores, "", "")
+			s.Require().NoError(cmd.ParseFlags(tc.args))
+
+			stores, err := GetStoresOrDefault(cmd, tc.defaultStores)
+			if tc.expErrMsg != "" {
+				s.Require().EqualError(err, tc.expErrMsg)
+				return
+			}
+			s.Require().NoError(err)
+			s.Require().Equal(tc.exp, stores)
 		})
 	}
 }
