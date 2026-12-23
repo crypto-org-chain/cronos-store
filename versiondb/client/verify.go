@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
-	"sync"
+	"strings"
 
 	"github.com/alitto/pond"
 	"github.com/cosmos/gogoproto/jsonpb"
@@ -54,6 +55,11 @@ func VerifyChangeSetCmd(defaultStores []string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// a repeated or aliased name would hand one store's files, or loaded tree, to two workers.
+			stores, err = normalizeStores(stores)
+			if err != nil {
+				return err
+			}
 
 			chainId, err := cmd.Flags().GetString(flagChainId)
 			if err != nil {
@@ -78,58 +84,52 @@ func VerifyChangeSetCmd(defaultStores []string) *cobra.Command {
 			}
 			// deferred before the pool so it runs after StopAndWait, once no task reads the trees
 			defer mtree.Close()
+			// no change set can bring a tree back down to the target.
+			if targetVersion > 0 && mtree.Version() > targetVersion {
+				return fmt.Errorf("loaded snapshot version %d is newer than target version %d", mtree.Version(), targetVersion)
+			}
 
-			// create fixed size task pool with big enough buffer.
 			pool := pond.New(concurrency, 0)
 			defer pool.StopAndWait()
-			group, _ := pool.GroupContext(context.Background())
 
-			var (
-				lastestVersion int64
-				storeInfosLock sync.Mutex
-			)
-			storeInfos := []storetypes.StoreInfo{}
-
-			for _, store := range stores {
-				tree := mtree.TreeByName(store)
-				if tree == nil {
-					tree = memiavl.New(0)
+			verified := make([]*storetypes.StoreInfo, len(stores))
+			err = memiavl.RunWorkerGroup(cmd.Context(), pool, stores, func(ctx context.Context, i int) (err error) {
+				if verified[i], err = replayStore(ctx, mtree, stores[i], changeSetDir, targetVersion, saveSnapshot); err != nil {
+					return fmt.Errorf("store %s: %w", stores[i], err)
 				}
-				group.Submit(func() error {
-					storeInfo, err := verifyOneStore(tree, store, changeSetDir, saveSnapshot, targetVersion)
-					if err != nil {
-						return err
-					}
-					if storeInfo == nil {
-						// the store don't exist before target version, don't affect the commit info and app hash.
-						return nil
-					}
-
-					storeInfosLock.Lock()
-					defer storeInfosLock.Unlock()
-					storeInfos = append(storeInfos, *storeInfo)
-					if storeInfo.CommitId.Version > lastestVersion {
-						lastestVersion = storeInfo.CommitId.Version
-					}
-					return nil
-				})
-			}
-			if err := group.Wait(); err != nil {
+				return nil
+			})
+			if err != nil {
 				return err
 			}
 
-			commitInfo := buildCommitInfo(storeInfos, lastestVersion)
+			storeInfos := make([]storetypes.StoreInfo, 0, len(verified))
+			var latestVersion int64
+			for _, info := range verified {
+				if info != nil {
+					storeInfos = append(storeInfos, *info)
+					latestVersion = max(latestVersion, info.CommitId.Version)
+				}
+			}
+
+			commitInfo := buildCommitInfo(storeInfos, latestVersion)
 
 			if len(saveSnapshot) > 0 {
-				// write multitree metadata
-				metadata := memiavl.MultiTreeMetadata{
-					CommitInfo: convertCommitInfo(&commitInfo),
+				// the output keeps each store's own version, but a multitree snapshot needs every tree at latestVersion.
+				snapshotInfo := &memiavl.CommitInfo{Version: latestVersion, StoreInfos: make([]memiavl.StoreInfo, len(commitInfo.StoreInfos))}
+				for i, info := range commitInfo.StoreInfos {
+					if info.CommitId.Version < latestVersion {
+						if err := memiavl.WriteSnapshotVersion(filepath.Join(saveSnapshot, info.Name), uint32(latestVersion)); err != nil {
+							return err
+						}
+					}
+					snapshotInfo.StoreInfos[i] = memiavl.StoreInfo{
+						Name:     info.Name,
+						CommitId: memiavl.CommitID{Version: latestVersion, Hash: info.CommitId.Hash},
+					}
 				}
-				bz, err := metadata.Marshal()
-				if err != nil {
-					return err
-				}
-				if err := memiavl.WriteFileSync(filepath.Join(saveSnapshot, memiavl.MetadataFileName), bz); err != nil {
+				// keeps the loaded InitialVersion, which memiavl uses to map versions to WAL indexes.
+				if err := mtree.WriteMetadata(saveSnapshot, snapshotInfo); err != nil {
 					return err
 				}
 			}
@@ -184,25 +184,57 @@ func VerifyChangeSetCmd(defaultStores []string) *cobra.Command {
 	return cmd
 }
 
-// verifyOneStore process a single store, can run in parallel with other stores.
-// if the store don't exist before the `targetVersion`, returns nil without error.
-func verifyOneStore(tree *memiavl.Tree, store, changeSetDir, saveSnapshot string, targetVersion int64) (*storetypes.StoreInfo, error) {
-	filesWithVersion, err := scanChangeSetFiles(changeSetDir, store)
+// replayStore closes the tree, even one mtree owns, so --concurrency bounds memory.
+// It returns nil for a store absent at the target.
+func replayStore(ctx context.Context, mtree *memiavl.MultiTree, store, changeSetDir string, targetVersion int64, snapshotDir string) (_ *storetypes.StoreInfo, err error) {
+	tree := mtree.TreeByName(store)
+	// a loaded store with no change sets still belongs in the app hash.
+	fromSnapshot := tree != nil
+	if tree == nil {
+		tree = memiavl.New(0)
+	}
+	defer func() { err = errors.Join(err, tree.Close()) }()
+
+	exists, err := verifyOneStore(ctx, tree, store, changeSetDir, targetVersion)
 	if err != nil {
 		return nil, err
 	}
+	if !exists && !fromSnapshot {
+		// the store don't exist before target version, don't affect the commit info and app hash.
+		return nil, nil
+	}
+	if targetVersion > 0 {
+		// like the live path, every store reaches the target, including a loaded one without change sets.
+		if err := advanceTreeVersion(tree, targetVersion); err != nil {
+			return nil, err
+		}
+	}
+	if snapshotDir != "" {
+		if err := tree.WriteSnapshotWithContext(ctx, filepath.Join(snapshotDir, store)); err != nil {
+			return nil, err
+		}
+	}
+	return &storetypes.StoreInfo{Name: store, CommitId: lastCommitID(tree)}, nil
+}
+
+// verifyOneStore reports false without error if the store doesn't exist before targetVersion.
+func verifyOneStore(ctx context.Context, tree *memiavl.Tree, store, changeSetDir string, targetVersion int64) (bool, error) {
+	filesWithVersion, err := scanChangeSetFiles(changeSetDir, store)
+	if err != nil {
+		return false, err
+	}
 
 	if len(filesWithVersion) == 0 {
-		return nil, nil
+		return false, nil
 	}
 	// set the initial version for the store
 	initialVersion := filesWithVersion[0].Version
 	if targetVersion > 0 && initialVersion > uint64(targetVersion) {
-		return nil, nil
+		return false, nil
 	}
 
 	if err := tree.SetInitialVersion(int64(initialVersion)); err != nil {
-		return nil, err
+		return false, err
 	}
 
 	for _, file := range filesWithVersion {
@@ -212,9 +244,15 @@ func verifyOneStore(tree *memiavl.Tree, store, changeSetDir, saveSnapshot string
 
 		err = withChangeSetFile(file.FileName, func(reader Reader) error {
 			_, err := IterateChangeSets(reader, func(version int64, changeSet *iavl.ChangeSet) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
 				if version <= tree.Version() {
 					// skip old change sets
 					return true, nil
+				}
+				if targetVersion > 0 && version > targetVersion {
+					return false, nil
 				}
 
 				// changesets only cover versions this store touched; bump through the gap so it
@@ -249,35 +287,33 @@ func verifyOneStore(tree *memiavl.Tree, store, changeSetDir, saveSnapshot string
 	}
 
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 
-	// no more changesets for this store; catch up to targetVersion like the live path would.
-	if targetVersion > 0 {
-		if err := advanceTreeVersion(tree, targetVersion); err != nil {
-			return nil, err
-		}
-	}
-
-	if len(saveSnapshot) > 0 {
-		snapshotDir := filepath.Join(saveSnapshot, store)
-		if err := os.MkdirAll(snapshotDir, os.ModePerm); err != nil {
-			return nil, err
-		}
-		if err := tree.WriteSnapshot(snapshotDir); err != nil {
-			return nil, err
-		}
-	}
-
-	return &storetypes.StoreInfo{
-		Name:     store,
-		CommitId: lastCommitID(tree),
-	}, nil
+	return true, nil
 }
 
-// advanceTreeVersion bumps `tree` with no-op saves up to `target`, without applying any
-// changeset. Used to keep a store's version in lockstep with the live path, which advances
-// every store's tree version every block regardless of whether it changed.
+// normalizeStores cleans names, drops repeats and rejects anything that isn't a single
+// directory. It copies instead of compacting in place: GetStoresOrDefault may return the
+// caller's shared defaultStores slice.
+func normalizeStores(stores []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(stores))
+	normalized := make([]string, 0, len(stores))
+	for _, store := range stores {
+		name := filepath.Clean(store)
+		if name == "." || name == ".." || strings.ContainsRune(name, filepath.Separator) {
+			return nil, fmt.Errorf("%w: %q must be a single directory name", errInvalidStoreName, store)
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		normalized = append(normalized, name)
+	}
+	return normalized, nil
+}
+
+// advanceTreeVersion saves empty versions up to target, as the live path bumps every store each block.
 func advanceTreeVersion(tree *memiavl.Tree, target int64) error {
 	for tree.Version() < target {
 		if _, _, err := tree.SaveVersion(false); err != nil {
@@ -289,12 +325,10 @@ func advanceTreeVersion(tree *memiavl.Tree, target int64) error {
 
 // lastCommitID build `CommitID` from a memiavl tree.
 func lastCommitID(tree *memiavl.Tree) storetypes.CommitID {
-	// copy out the hash in case it's relied on mmap-ed file.
-	var hash [memiavl.SizeHash]byte
-	copy(hash[:], tree.RootHash())
+	// RootHash never aliases mmap-ed bytes, so the hash outlives the snapshot.
 	return storetypes.CommitID{
 		Version: tree.Version(),
-		Hash:    hash[:],
+		Hash:    tree.RootHash(),
 	}
 }
 
@@ -306,23 +340,6 @@ func buildCommitInfo(storeInfos []storetypes.StoreInfo, version int64) storetype
 
 	return storetypes.CommitInfo{
 		Version:    version,
-		StoreInfos: storeInfos,
-	}
-}
-
-func convertCommitInfo(commitInfo *storetypes.CommitInfo) *memiavl.CommitInfo {
-	storeInfos := make([]memiavl.StoreInfo, len(commitInfo.StoreInfos))
-	for i, storeInfo := range commitInfo.StoreInfos {
-		storeInfos[i] = memiavl.StoreInfo{
-			Name: storeInfo.Name,
-			CommitId: memiavl.CommitID{
-				Version: storeInfo.CommitId.Version,
-				Hash:    storeInfo.CommitId.Hash,
-			},
-		}
-	}
-	return &memiavl.CommitInfo{
-		Version:    commitInfo.Version,
 		StoreInfos: storeInfos,
 	}
 }

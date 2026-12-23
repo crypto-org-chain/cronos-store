@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- [#107](https://github.com/crypto-org-chain/cronos-store/pull/107) fix(versiondb): make verify fail on worker panics, dedup stores and keep loaded stores (behavior change: loaded stores without change sets now count in the app hash)
 - [#170](https://github.com/crypto-org-chain/cronos-store/pull/170) fix(versiondb): fix changeset dump flags and read dump-versiondb history in windows (CLI breaking: `to-versiondb` requires `--store`, and invalid versions, zlib levels, store lists and store names are errors)
 - [#164](https://github.com/crypto-org-chain/cronos-store/pull/164) perf(store): reuse cached historical DBs in CacheMultiStoreWithVersion
 - [#171](https://github.com/crypto-org-chain/cronos-store/pull/171) fix(versiondb): free RocksDB options leaked by NewVersionDBOpts and NewStore (API breaking: `AppRocksDBOptions` must return new options on each call)
