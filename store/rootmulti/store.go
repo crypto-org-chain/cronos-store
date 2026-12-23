@@ -7,7 +7,6 @@ import (
 	"math"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	dbm "github.com/cosmos/cosmos-db"
@@ -27,269 +26,61 @@ import (
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 )
 
-const defaultHistoricalDBCacheSize = 4
-
-// historicalDBEntry is a cached read-only *memiavl.DB, ref-counted so it's
-// only closed once every borrow() has a matching release().
-type historicalDBEntry struct {
-	version int64
-	db      *memiavl.DB
-	refs    int  // active borrows
-	evicted bool // removed from the LRU index but still held by a borrow
+// pinnedDB is a committed read-only DB, closed when its last reference is released.
+type pinnedDB struct {
+	db         *memiavl.DB
+	commitInfo *types.CommitInfo
+	refs       atomic.Int64
+	closeDB    func() error // replaced in tests
 }
 
-// historicalDBCache is a small bounded LRU cache of read-only *memiavl.DB
-// instances keyed by version.
-type historicalDBCache struct {
-	mu      sync.Mutex // never held across a DB close, which can take milliseconds
-	maxSize int
-	entries []*historicalDBEntry // index 0 is most-recently used
-	loading map[int64]*historicalDBLoad
-	closed  bool
-	loadSem chan struct{} // bounds concurrent slow-path loads to maxSize
-	logger  log.Logger
-	closeDB func(*memiavl.DB) error // replaced in tests to check closes happen outside c.mu
+func newPinnedDB(db *memiavl.DB, commitInfo *types.CommitInfo) *pinnedDB {
+	p := &pinnedDB{db: db, commitInfo: commitInfo, closeDB: db.Close}
+	p.refs.Store(1)
+	return p
 }
 
-// historicalDBLoad is an in-flight load that concurrent misses for the same
-// version wait on instead of each loading their own copy.
-type historicalDBLoad struct {
-	done    chan struct{}
-	waiters int // borrowers joining the loader; each gets a ref on success
-	entry   *historicalDBEntry
-	err     error
-}
-
-var (
-	errHistoricalDBCacheClosed = stderrors.New("historicalDBCache: cache is closed")
-	errHistoricalDBLoadAborted = stderrors.New("historicalDBCache: load did not complete")
-)
-
-func newHistoricalDBCache(maxSize int, logger log.Logger) *historicalDBCache {
-	if maxSize <= 0 {
-		maxSize = defaultHistoricalDBCacheSize
-	}
-	return &historicalDBCache{
-		maxSize: maxSize,
-		loading: make(map[int64]*historicalDBLoad),
-		loadSem: make(chan struct{}, maxSize),
-		logger:  logger,
-		closeDB: (*memiavl.DB).Close,
+// retain adds n references for a caller that already holds one, and panics if none is held.
+func (p *pinnedDB) retain(n int) {
+	if !p.tryRetain(n) {
+		panic(fmt.Sprintf("pinnedDB: retain with refs=%d", p.refs.Load()))
 	}
 }
 
-// closeLogged logs instead of returning: a housekeeping close is not the outcome of the call that triggers it.
-func (c *historicalDBCache) closeLogged(db *memiavl.DB) {
-	if err := c.closeDB(db); err != nil {
-		c.logger.Error("failed to close historical DB", "err", err)
+// tryRetain adds n only while a reference is held, so a closed DB is never revived.
+func (p *pinnedDB) tryRetain(n int) bool {
+	for cur := p.refs.Load(); cur > 0; cur = p.refs.Load() {
+		if p.refs.CompareAndSwap(cur, cur+int64(n)) {
+			return true
+		}
 	}
+	return false
 }
 
-// lookup returns the cached entry for version and moves it to the front
-// (MRU), incrementing its ref count. Returns nil if not cached. Caller must
-// hold c.mu.
-func (c *historicalDBCache) lookup(version int64) *historicalDBEntry {
-	for i, e := range c.entries {
-		if e.version == version {
-			e.refs++
-			copy(c.entries[1:i+1], c.entries[0:i]) // move to front (MRU)
-			c.entries[0] = e
-			return e
+func (p *pinnedDB) release() error {
+	switch n := p.refs.Add(-1); {
+	case n < 0:
+		panic(fmt.Sprintf("pinnedDB: release with refs=%d", n))
+	case n == 0:
+		if err := p.closeDB(); err != nil {
+			return fmt.Errorf("version %d: %w", p.commitInfo.GetVersion(), err)
 		}
 	}
 	return nil
 }
 
-// borrow returns the cached entry for version, loading it via load() if it is
-// not already cached. Concurrent misses for one version share a single load.
-// The caller MUST call release() when done. load must return a non-nil DB when err is nil.
-func (c *historicalDBCache) borrow(version int64, load func() (*memiavl.DB, error)) (*historicalDBEntry, error) {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, errHistoricalDBCacheClosed
-	}
-	if e := c.lookup(version); e != nil {
-		c.mu.Unlock()
-		return e, nil
-	}
-	if call, ok := c.loading[version]; ok {
-		call.waiters++
-		c.mu.Unlock()
-		<-call.done
-		return call.entry, call.err
-	}
-	call := &historicalDBLoad{done: make(chan struct{})}
-	c.loading[version] = call
-	c.mu.Unlock()
-
-	c.fill(version, call, load)
-	return call.entry, call.err
-}
-
-// fill loads outside c.mu so slow I/O doesn't block other borrowers, and
-// publishes the result to every waiter even if load panics.
-func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load func() (*memiavl.DB, error)) {
-	var db, unborrowed *memiavl.DB
-	call.err = errHistoricalDBLoadAborted // kept if load panics
-	defer func() {
-		c.mu.Lock()
-		// Removing the load and inserting the entry under one lock means later
-		// borrowers either joined call (counted in waiters) or will find the entry.
-		current := c.loading[version] == call // false only when invalidate dropped this load; the slot may now hold a fresh one
-		if current {
-			delete(c.loading, version)
-		}
-		refs := 1 + call.waiters
-		switch {
-		case call.err != nil: // borrowers get the error; nothing to publish
-		case c.closed:
-			call.err = errHistoricalDBCacheClosed
-		case !current:
-			// invalidated mid-load: this DB may map unlinked files, so only its waiters get it.
-			call.entry = &historicalDBEntry{version: version, db: db, refs: refs, evicted: true}
-		default:
-			call.entry, unborrowed = c.insert(version, db, refs)
-		}
-		c.mu.Unlock()
-		close(call.done) // waiters don't wait on the closes below
-		if call.entry == nil && db != nil {
-			c.closeLogged(db)
-		}
-		if unborrowed != nil {
-			c.closeLogged(unborrowed)
-		}
-	}()
-
-	// Cap concurrent loads at maxSize so a burst of distinct-version queries
-	// can't fan out unbounded fd/mmap usage; excess loaders queue here.
-	c.loadSem <- struct{}{}
-	defer func() { <-c.loadSem }()
-
-	db, call.err = load()
-}
-
-// insert evicts the LRU entry when full and returns its DB if unborrowed, to close after unlocking c.mu. Caller must hold c.mu.
-func (c *historicalDBCache) insert(version int64, db *memiavl.DB, refs int) (entry *historicalDBEntry, unborrowed *memiavl.DB) {
-	if len(c.entries) >= c.maxSize {
-		oldest := c.entries[len(c.entries)-1]
-		c.entries = c.entries[:len(c.entries)-1]
-		oldest.evicted = true
-		if oldest.refs == 0 {
-			unborrowed = oldest.db
-		}
-	}
-
-	entry = &historicalDBEntry{version: version, db: db, refs: refs}
-	c.entries = append([]*historicalDBEntry{entry}, c.entries...) // prepend as MRU
-	return entry, unborrowed
-}
-
-// release decrements the ref count and closes the DB if it was evicted and
-// this was the last borrow.
-func (c *historicalDBCache) release(e *historicalDBEntry) {
-	if e == nil {
-		return
-	}
-	if c.unref(e) {
-		c.closeLogged(e.db)
+// releaseLogged is release for callers that can't act on a close error.
+func (p *pinnedDB) releaseLogged(logger log.Logger) {
+	if err := p.release(); err != nil {
+		logger.Error("failed to close read-only DB", "err", err)
 	}
 }
 
-// unref drops a borrow and reports whether the entry's DB is now evicted and unborrowed, so the caller closes it.
-func (c *historicalDBCache) unref(e *historicalDBEntry) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if e.refs <= 0 {
-		panic(fmt.Sprintf("historicalDBCache: release called on entry with refs=%d", e.refs))
-	}
-	e.refs--
-	return e.refs == 0 && e.evicted
-}
-
-// close drains the cache; entries still borrowed are closed by release() once
-// their last borrower is done.
-func (c *historicalDBCache) close() error {
-	c.mu.Lock()
-	c.closed = true
-	unborrowed := c.evictAllLocked()
-	c.mu.Unlock()
-	return c.closeAll(unborrowed)
-}
-
-// invalidate drains the cache and makes in-flight loads serve their result uncached,
-// for when the directory the DBs are mapped over is being replaced.
-func (c *historicalDBCache) invalidate() error {
-	c.mu.Lock()
-	clear(c.loading) // later borrowers start a fresh load instead of joining one over the old files
-	unborrowed := c.evictAllLocked()
-	c.mu.Unlock()
-	return c.closeAll(unborrowed)
-}
-
-// evictAllLocked empties the cache and returns the unborrowed DBs, to close after unlocking c.mu.
-func (c *historicalDBCache) evictAllLocked() []*memiavl.DB {
-	var unborrowed []*memiavl.DB
-	for _, e := range c.entries {
-		e.evicted = true
-		if e.refs == 0 {
-			unborrowed = append(unborrowed, e.db)
-		}
-	}
-	c.entries = nil
-	return unborrowed
-}
-
-// closeAll closes every DB even if one fails, so an error doesn't leak the rest.
-func (c *historicalDBCache) closeAll(dbs []*memiavl.DB) error {
-	var errs []error
-	for _, db := range dbs {
-		errs = append(errs, c.closeDB(db))
-	}
-	return stderrors.Join(errs...)
-}
-
-// loadAtVersion loads a read-only memiavl DB pinned to version, rejecting
-// memiavl.Load's silent fallback to the latest reachable version.
-func loadAtVersion(dir string, opts memiavl.Options, chainId string, version int64) (*memiavl.DB, error) {
-	opts.TargetVersion = uint32(version)
-	opts.ReadOnly = true
-	// historicalDBCache's LRU can close this DB, unmapping its snapshot, while a caller still holds a ResponseQuery referencing it.
-	opts.ZeroCopy = false
-	db, err := memiavl.Load(dir, opts, chainId)
-	if err != nil {
-		return nil, err
-	}
-	if actual := db.Version(); actual != version {
-		_ = db.Close()
-		return nil, fmt.Errorf("failed to load state at height %d; latest height is %d", version, actual)
-	}
-	return db, nil
-}
-
-// querySnapshot is a copy-on-write view of committed state; latest-height reads
-// use it instead of rs.db, which Commit mutates in place.
-type querySnapshot struct {
-	// a copy of rs.db, so it stays open after rs.db closes, until refs reaches zero.
-	db             *memiavl.DB
-	lastCommitInfo *types.CommitInfo
-	// rs.stores when published; a reload replaces that field but never mutates the map.
-	stores map[types.StoreKey]types.CommitStore
-	// one for the publish slot plus one per reader; db is closed at zero.
-	refs atomic.Int64
-}
-
-func newQuerySnapshot(db *memiavl.DB, lastCommitInfo *types.CommitInfo, stores map[types.StoreKey]types.CommitStore) *querySnapshot {
-	snap := &querySnapshot{db: db, lastCommitInfo: lastCommitInfo, stores: stores}
-	snap.refs.Store(1)
-	return snap
-}
-
-func (s *querySnapshot) release() error {
-	if s.refs.Add(-1) == 0 {
-		return s.db.Close()
-	}
-	return nil
+// versionView pins one committed DB for reads; release each reference exactly once.
+type versionView struct {
+	*pinnedDB
+	// rs.stores when the view was published; a reload replaces that field but never mutates the map.
+	mounted map[types.StoreKey]types.CommitStore
 }
 
 const CommitInfoFileName = "commit_infos"
@@ -318,7 +109,10 @@ type Store struct {
 	supportExportNonSnapshotVersion bool
 
 	historicalDBCache *historicalDBCache
-	querySnapshot     atomic.Pointer[querySnapshot]
+	// querySnapshot is a copy-on-write view of committed state; latest-height reads
+	// use it instead of db, which Commit mutates in place. Its DB is a copy of
+	// db, so it stays open after db closes; this slot holds one reference.
+	querySnapshot atomic.Pointer[versionView]
 }
 
 func NewStore(dir string, logger log.Logger, sdk46Compact, supportExportNonSnapshotVersion bool, chainId string) *Store {
@@ -343,7 +137,7 @@ func (rs *Store) publishQuerySnapshot() *types.CommitInfo {
 	// zero-copy follows rs.db: results stay mapped while the DB or a reader holds their generation; the DB drops it one reload after retiring it, or on close.
 	db := rs.db.CopyWithCacheSize(0)
 	info := rs.commitInfoFromDB(db)
-	rs.replaceQuerySnapshot(newQuerySnapshot(db, info, rs.stores))
+	rs.replaceQuerySnapshot(&versionView{pinnedDB: newPinnedDB(db, info), mounted: rs.stores})
 	return info
 }
 
@@ -365,38 +159,30 @@ func (rs *Store) sdkCommitInfo(info *memiavl.CommitInfo) *types.CommitInfo {
 
 // replaceQuerySnapshot publishes snap (nil to unpublish) and drops the slot's
 // reference on the previous one; readers still holding it keep it mapped.
-func (rs *Store) replaceQuerySnapshot(snap *querySnapshot) {
+func (rs *Store) replaceQuerySnapshot(snap *versionView) {
 	if old := rs.querySnapshot.Swap(snap); old != nil {
-		rs.releaseQuerySnapshot(old)
-	}
-}
-
-func (rs *Store) releaseQuerySnapshot(snap *querySnapshot) {
-	if err := snap.release(); err != nil {
-		rs.logger.Error("failed to close query snapshot", "err", err)
+		old.releaseLogged(rs.logger)
 	}
 }
 
 // acquireQuerySnapshot returns the published snapshot with a reference the
 // caller must release, or nil when none is published.
-func (rs *Store) acquireQuerySnapshot() *querySnapshot {
+func (rs *Store) acquireQuerySnapshot() *versionView {
 	for {
 		snap := rs.querySnapshot.Load()
 		if snap == nil {
 			return nil
 		}
-		for n := snap.refs.Load(); n > 0; n = snap.refs.Load() {
-			if snap.refs.CompareAndSwap(n, n+1) {
-				return snap
-			}
+		if snap.tryRetain(1) {
+			return snap
 		}
-		// released between Load and CompareAndSwap: a newer one, or nil on close, is published.
+		// released between Load and tryRetain: a newer one, or nil on close, is published.
 	}
 }
 
 func (rs *Store) latestCommitInfo() *types.CommitInfo {
 	if snap := rs.querySnapshot.Load(); snap != nil {
-		return snap.lastCommitInfo
+		return snap.commitInfo
 	}
 	return nil
 }
@@ -459,7 +245,10 @@ func (rs *Store) Commit() types.CommitID {
 		}
 	}
 
-	return rs.publishQuerySnapshot().CommitID()
+	info := rs.publishQuerySnapshot()
+	// memiavl prunes in the background, so a pruned height's DB is evicted by the first commit after the earliest version advances.
+	rs.historicalDBCache.evictBelow(rs.earliestVersion(rs.db))
+	return info.CommitID()
 }
 
 func (rs *Store) Close() error {
@@ -556,12 +345,12 @@ func (rs *Store) CacheMultiStore() types.CacheMultiStore {
 	return cachemulti.NewStore(stores, nil, nil, nil)
 }
 
-func (rs *Store) cacheMultiStoreFromDB(db *memiavl.DB, mounted map[types.StoreKey]types.CommitStore, release func() error) types.CacheMultiStore {
-	closer := newQueryCloser(release, rs.logger)
+func (rs *Store) cacheMultiStoreFromView(view *versionView) types.CacheMultiStore {
+	closer := newQueryCloser(view.release, rs.logger)
 	stores := make(map[types.StoreKey]types.CacheWrapper)
 
 	// add the transient/mem stores registered in current app.
-	for k, store := range mounted {
+	for k, store := range view.mounted {
 		if store.GetStoreType() != types.StoreTypeIAVL {
 			stores[k] = store
 		}
@@ -569,7 +358,7 @@ func (rs *Store) cacheMultiStoreFromDB(db *memiavl.DB, mounted map[types.StoreKe
 
 	// a historical db may hold trees a later StoreUpgrade deleted or renamed;
 	// skip those, there's no current StoreKey for them.
-	for _, tree := range db.Trees() {
+	for _, tree := range view.db.Trees() {
 		key, ok := rs.keysByName[tree.Name]
 		if !ok {
 			continue
@@ -585,49 +374,49 @@ func (rs *Store) cacheMultiStoreFromDB(db *memiavl.DB, mounted map[types.StoreKe
 //
 // version == 0 means the latest committed snapshot, not the live working state.
 func (rs *Store) CacheMultiStoreWithVersion(version int64) (types.CacheMultiStore, error) {
-	snap, mounted, err := rs.acquireForVersion(version)
+	view, err := rs.openVersion(version)
 	if err != nil {
 		return nil, err
 	}
-	if snap != nil {
-		// the caller's Close releases the snapshot, so it outlives later reloads.
-		return rs.cacheMultiStoreFromDB(snap.db, mounted, snap.release), nil
-	}
-	entry, err := rs.borrowHistoricalDB(version)
-	if err != nil {
-		return nil, err
-	}
-	release := func() error {
-		rs.historicalDBCache.release(entry)
-		return nil
-	}
-	return rs.cacheMultiStoreFromDB(entry.db, mounted, release), nil
+	// the caller's Close releases the view, so it outlives later reloads.
+	return rs.cacheMultiStoreFromView(view), nil
 }
 
-func (rs *Store) borrowHistoricalDB(version int64) (*historicalDBEntry, error) {
-	return rs.historicalDBCache.borrow(version, func() (*memiavl.DB, error) {
-		return loadAtVersion(rs.dir, rs.opts, rs.chainId, version)
-	})
-}
-
-// acquireForVersion returns the published snapshot, with a reference to release, when
-// version is 0 or its height, and a nil snapshot for any other height, which callers load
-// from disk. mounted is the snapshot's stores either way.
-func (rs *Store) acquireForVersion(version int64) (snap *querySnapshot, mounted map[types.StoreKey]types.CommitStore, err error) {
-	snap = rs.acquireQuerySnapshot()
+// openVersion pins the published snapshot when version is 0 or its height, or a cached
+// DB for an older retained height; any other height is an error.
+func (rs *Store) openVersion(version int64) (*versionView, error) {
+	snap := rs.acquireQuerySnapshot()
 	if snap == nil {
-		return nil, nil, errors.Wrap(sdkerrors.ErrInvalidRequest, "store is not loaded")
+		return nil, errors.Wrap(sdkerrors.ErrInvalidRequest, "store is not loaded")
 	}
-	if version == 0 || version == snap.lastCommitInfo.Version {
-		return snap, snap.stores, nil
+	latest := snap.commitInfo.Version
+	if version == 0 || version == latest {
+		return snap, nil
 	}
-	mounted = snap.stores
+	mounted, earliest := snap.mounted, rs.earliestVersion(snap.db)
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
-	rs.releaseQuerySnapshot(snap)
-	if version < 0 || version > math.MaxUint32 {
-		return nil, nil, fmt.Errorf("version out of range: %d", version)
+	snap.releaseLogged(rs.logger)
+	// reject before borrowing so an unservable height never waits for a load slot; with earliest
+	// unreadable (0), a pruned height falls through and fails with the load's own error.
+	if version < earliest || version > latest {
+		return nil, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d is outside the retained range %d..%d", version, earliest, latest)
 	}
-	return nil, mounted, nil
+	pinned, err := rs.historicalDBCache.borrow(version, func() (*pinnedDB, error) {
+		db, err := loadAtVersion(rs.dir, rs.opts, rs.chainId, version)
+		if err != nil {
+			return nil, err
+		}
+		return newPinnedDB(db, rs.commitInfoFromDB(db)), nil
+	})
+	if err != nil {
+		// a prune can pass the height while its load is queued or running.
+		if current := rs.EarliestVersion(); version < current {
+			rs.logger.Info("height was pruned while loading", "height", version, "earliest", current, "err", err)
+			return nil, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d was pruned, earliest is %d", version, current)
+		}
+		return nil, err
+	}
+	return &versionView{pinnedDB: pinned, mounted: mounted}, nil
 }
 
 // GetStore Implements interface MultiStore
@@ -678,8 +467,12 @@ func (rs *Store) EarliestVersion() int64 {
 	if snap == nil {
 		return 0
 	}
-	defer rs.releaseQuerySnapshot(snap)
-	db := snap.db
+	defer snap.releaseLogged(rs.logger)
+	return rs.earliestVersion(snap.db)
+}
+
+// earliestVersion is 0 when it can't be read.
+func (rs *Store) earliestVersion(db *memiavl.DB) int64 {
 	// memiavl prunes WAL entries up to the earliest retained snapshot, so the
 	// earliest queryable version is the version of that snapshot.
 	v, err := db.EarliestVersion()
@@ -1066,22 +859,11 @@ func (rs *Store) GetStoreByName(name string) types.Store {
 func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 	version := req.Height
 
-	snap, _, err := rs.acquireForVersion(version)
+	view, err := rs.openVersion(version)
 	if err != nil {
 		return nil, err
 	}
-	var db *memiavl.DB
-	if snap != nil {
-		defer rs.releaseQuerySnapshot(snap)
-		db = snap.db
-	} else {
-		borrowedEntry, err := rs.borrowHistoricalDB(version)
-		if err != nil {
-			return nil, err
-		}
-		defer rs.historicalDBCache.release(borrowedEntry)
-		db = borrowedEntry.db
-	}
+	defer view.releaseLogged(rs.logger)
 
 	path := req.Path
 	storeName, subpath, err := parsePath(path)
@@ -1089,10 +871,9 @@ func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 		return nil, err
 	}
 
-	// db may be a historical snapshot whose store set differs from the
-	// currently-mounted keysByName (e.g. stores deleted or renamed by a
-	// later upgrade), so the snapshot's own tree set is authoritative.
-	tree := db.TreeByName(storeName)
+	// a historical view's store set can differ from keysByName (a later upgrade
+	// deleted or renamed stores), so the view's own tree set is authoritative.
+	tree := view.db.TreeByName(storeName)
 	if tree == nil {
 		if _, ok := rs.keysByName[storeName]; !ok {
 			return nil, errors.Wrapf(sdkerrors.ErrUnknownRequest, "no such store: %s", storeName)
@@ -1117,16 +898,8 @@ func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 		return nil, errors.Wrap(sdkerrors.ErrInvalidRequest, "proof is unexpectedly empty; ensure height has not been pruned")
 	}
 
-	// the published snapshot already holds its converted commit info.
-	var commitInfo *types.CommitInfo
-	if snap != nil {
-		commitInfo = snap.lastCommitInfo
-	} else {
-		commitInfo = rs.commitInfoFromDB(db)
-	}
-
 	// Restore origin path and append proof op.
-	res.ProofOps.Ops = append(res.ProofOps.Ops, commitInfo.ProofOp(storeName))
+	res.ProofOps.Ops = append(res.ProofOps.Ops, view.commitInfo.ProofOp(storeName))
 
 	return res, nil
 }

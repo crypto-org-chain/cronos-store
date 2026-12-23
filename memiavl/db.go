@@ -677,6 +677,7 @@ func (db *DB) pruneSnapshots() {
 		}
 
 		counter := db.snapshotKeepRecent
+		earliestKept := currentVersion
 		if err := traverseSnapshots(db.dir, false, func(version int64) (bool, error) {
 			if version >= currentVersion {
 				// ignore any newer snapshot directories, there could be ongoning snapshot rewrite.
@@ -685,8 +686,13 @@ func (db *DB) pruneSnapshots() {
 
 			if counter > 0 {
 				counter--
+				earliestKept = version
 				return false, nil
 			}
+
+			// advance before deleting, so readers reject these heights instead of failing to load them.
+			// The scan is newest first, so every kept snapshot has been seen by now.
+			db.earliestSnapshotCache.Store(earliestCacheEntry(earliestKept))
 
 			name := snapshotName(version)
 			db.logger.Info("prune snapshot", "name", name)
@@ -704,9 +710,7 @@ func (db *DB) pruneSnapshots() {
 		// truncate WAL until the earliest remaining snapshot
 		earliestVersion, err := firstSnapshotVersion(db.dir)
 		if err != nil {
-			// The snapshots are already deleted, so a cached version may name one of
-			// them. Invalidate to force readers back to a directory scan.
-			db.earliestSnapshotCache.Store(0)
+			// the cached earliest version stays valid, since it never names a deleted snapshot.
 			db.logger.Error("failed to find first snapshot", "err", err)
 			return
 		}
@@ -1152,7 +1156,7 @@ func (db *DB) FirstVersion() (int64, error) {
 // lower bound for queries.
 //
 // The node Status endpoint calls this per request, so the earliest snapshot
-// version is cached and refreshed by pruneSnapshots instead of scanning the
+// version is cached and kept current by pruneSnapshots instead of scanning the
 // snapshot directory. While snapshot-0 is the earliest one kept,
 // the result is initialVersion, read under db.mtx since SetInitialVersion and
 // Reload can still change it.

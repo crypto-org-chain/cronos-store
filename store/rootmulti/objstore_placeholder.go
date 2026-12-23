@@ -6,8 +6,9 @@ package rootmulti
 import (
 	"fmt"
 
-	"github.com/cosmos/cosmos-sdk/store/v2/types"
 	"github.com/crypto-org-chain/cronos-store/memiavl"
+
+	"github.com/cosmos/cosmos-sdk/store/v2/types"
 )
 
 func (rs *Store) GetObjKVStore(key types.StoreKey) types.ObjKVStore {

@@ -1649,6 +1649,89 @@ func waitPrune(db *DB) {
 	db.pruneSnapshotLock.Unlock() //nolint:staticcheck // empty section intentional: Lock blocks until prune goroutine finishes
 }
 
+type blockingLogger struct {
+	Logger
+	msg              string
+	once             sync.Once
+	reached, unblock chan struct{}
+}
+
+func (l *blockingLogger) Info(msg string, _ ...interface{}) {
+	if msg == l.msg {
+		l.once.Do(func() {
+			close(l.reached)
+			<-l.unblock
+		})
+	}
+}
+
+func TestEarliestVersionAdvancesBeforeSnapshotsAreDeleted(t *testing.T) {
+	testCases := []struct {
+		name        string
+		duringPrune func(t *testing.T, dir string)
+	}{
+		{"prune succeeds", func(*testing.T, string) {}},
+		{"no snapshot found after the prune", removeSnapshots},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := &blockingLogger{Logger: NewNopLogger(), msg: "prune snapshot", reached: make(chan struct{}), unblock: make(chan struct{})}
+			unblock := sync.OnceFunc(func() { close(logger.unblock) })
+			db, err := Load(t.TempDir(), Options{
+				CreateIfMissing:    true,
+				InitialStores:      []string{testStoreName},
+				SnapshotKeepRecent: 1,
+				Logger:             logger,
+			}, TestAppChainID)
+			require.NoError(t, err)
+			defer func() {
+				unblock() // Close waits for the prune
+				require.NoError(t, db.Close())
+			}()
+			for range 3 {
+				_, err := db.Commit()
+				require.NoError(t, err)
+				require.NoError(t, db.RewriteSnapshot())
+				require.NoError(t, db.Reload())
+			}
+			require.NoError(t, db.WaitAsyncCommit())
+			before, err := db.EarliestVersion()
+			require.NoError(t, err)
+			require.EqualValues(t, 1, before)
+
+			db.pruneSnapshots()
+			select {
+			case <-logger.reached:
+			case <-time.After(10 * time.Second):
+				require.Fail(t, "the prune must reach its first deletion")
+			}
+
+			during, err := db.EarliestVersion()
+			require.NoError(t, err)
+			require.EqualValues(t, 2, during, "a height whose snapshot is being deleted must already be out of range")
+			tc.duringPrune(t, db.dir)
+			unblock()
+			waitPrune(db)
+			after, err := db.EarliestVersion()
+			require.NoError(t, err)
+			require.Equal(t, during, after)
+		})
+	}
+}
+
+func removeSnapshots(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		if e.IsDir() && isSnapshotName(e.Name()) {
+			require.NoError(t, os.RemoveAll(filepath.Join(dir, e.Name())))
+		}
+	}
+	_, err = firstSnapshotVersion(dir)
+	require.Error(t, err)
+}
+
 func TestPruneSnapshotsFirstSnapshotVersionError(t *testing.T) {
 	logger := &recordingLogger{}
 	db, err := Load(t.TempDir(), Options{
@@ -1668,17 +1751,7 @@ func TestPruneSnapshotsFirstSnapshotVersionError(t *testing.T) {
 	_, err = db.Commit()
 	require.NoError(t, err)
 
-	// Poison the cache, as if pruning had previously found a real snapshot.
-	db.earliestSnapshotCache.Store(1)
-
-	// remove every snapshot directory so firstSnapshotVersion errors out.
-	entries, err := os.ReadDir(db.dir)
-	require.NoError(t, err)
-	for _, e := range entries {
-		if e.IsDir() {
-			require.NoError(t, os.RemoveAll(filepath.Join(db.dir, e.Name())))
-		}
-	}
+	removeSnapshots(t, db.dir)
 
 	db.pruneSnapshots()
 	waitPrune(db)
@@ -1687,8 +1760,6 @@ func TestPruneSnapshotsFirstSnapshotVersionError(t *testing.T) {
 	require.Contains(t, errs, "failed to find first snapshot")
 	// the truncation path must not have been reached with the bogus zero value.
 	require.NotContains(t, errs, "failed to truncate wal")
-	require.Zero(t, db.earliestSnapshotCache.Load(),
-		"cache must be invalidated rather than left pointing at an already-deleted snapshot")
 }
 
 func TestPruneSnapshotsInitialVersionUnderflowGuard(t *testing.T) {
