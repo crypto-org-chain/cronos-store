@@ -626,6 +626,37 @@ func TestHistoricalDBCacheEvictBelow(t *testing.T) {
 	}
 }
 
+func TestHistoricalDBCacheSurfacesReleaseErrors(t *testing.T) {
+	testCases := []struct {
+		name   string
+		drain  func(*historicalDBCache) error
+		logged bool
+	}{
+		{"close returns it", (*historicalDBCache).close, false},
+		{"invalidate returns it", (*historicalDBCache).invalidate, false},
+		{"evictBelow logs it", func(c *historicalDBCache) error { c.evictBelow(2); return nil }, true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			cache := newHistoricalDBCache(1, log.NewLogger(&logs))
+			errRelease := stderrors.New("release failed")
+			cache.releaseDB = func(*pinnedDB) error { return errRelease }
+			cache.insert(1, newPinnedDB(nil, nil))
+
+			err := tc.drain(cache)
+
+			if tc.logged {
+				require.NoError(t, err)
+				require.Contains(t, logs.String(), errRelease.Error())
+			} else {
+				require.ErrorIs(t, err, errRelease)
+			}
+			require.Empty(t, cachedVersions(cache))
+		})
+	}
+}
+
 // memiavl.Load falls back to the latest reachable version for a target past the WAL.
 func TestLoadAtVersionRejectsUnreachedHeight(t *testing.T) {
 	store, versions := newTestStore(t, 2)

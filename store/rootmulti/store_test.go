@@ -1225,9 +1225,9 @@ func TestPinnedDBRefMisusePanics(t *testing.T) {
 func TestAcquireQuerySnapshotSkipsReleasedSnapshot(t *testing.T) {
 	rs := NewStore(t.TempDir(), log.NewNopLogger(), false, false, TestAppChainID)
 	// a reader can load a snapshot from the slot just as its last reference goes.
-	rs.querySnapshot.Store(&querySnapshot{})
+	rs.querySnapshot.Store(&versionView{pinnedDB: &pinnedDB{}})
 
-	acquired := make(chan *querySnapshot, 1)
+	acquired := make(chan *versionView, 1)
 	go func() { acquired <- rs.acquireQuerySnapshot() }()
 	select {
 	case <-acquired:
@@ -1235,7 +1235,7 @@ func TestAcquireQuerySnapshotSkipsReleasedSnapshot(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 
-	live := newQuerySnapshot(nil, &types.CommitInfo{}, nil)
+	live := &versionView{pinnedDB: newPinnedDB(nil, &types.CommitInfo{})}
 	rs.querySnapshot.Store(live)
 	require.Same(t, live, <-acquired)
 	require.EqualValues(t, 2, live.refs.Load())

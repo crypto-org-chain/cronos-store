@@ -75,19 +75,11 @@ func (p *pinnedDB) releaseLogged(logger log.Logger) {
 	}
 }
 
-// querySnapshot is a copy-on-write view of committed state; latest-height reads
-// use it instead of rs.db, which Commit mutates in place. Its db is a copy of
-// rs.db, so it stays open after rs.db closes; the publish slot holds one reference.
-type querySnapshot struct {
-	pinnedDB
-	// rs.stores when published; a reload replaces that field but never mutates the map.
-	stores map[types.StoreKey]types.CommitStore
-}
-
-func newQuerySnapshot(db *memiavl.DB, commitInfo *types.CommitInfo, stores map[types.StoreKey]types.CommitStore) *querySnapshot {
-	snap := &querySnapshot{pinnedDB: pinnedDB{db: db, commitInfo: commitInfo}, stores: stores}
-	snap.refs.Store(1)
-	return snap
+// versionView pins one committed DB for reads; release each reference exactly once.
+type versionView struct {
+	*pinnedDB
+	// rs.stores when the view was published; a reload replaces that field but never mutates the map.
+	mounted map[types.StoreKey]types.CommitStore
 }
 
 const CommitInfoFileName = "commit_infos"
@@ -116,7 +108,10 @@ type Store struct {
 	supportExportNonSnapshotVersion bool
 
 	historicalDBCache *historicalDBCache
-	querySnapshot     atomic.Pointer[querySnapshot]
+	// querySnapshot is a copy-on-write view of committed state; latest-height reads
+	// use it instead of db, which Commit mutates in place. Its DB is a copy of
+	// db, so it stays open after db closes; this slot holds one reference.
+	querySnapshot atomic.Pointer[versionView]
 }
 
 func NewStore(dir string, logger log.Logger, sdk46Compact, supportExportNonSnapshotVersion bool, chainId string) *Store {
@@ -141,7 +136,7 @@ func (rs *Store) publishQuerySnapshot() *types.CommitInfo {
 	// zero-copy follows rs.db: results stay mapped while the DB or a reader holds their generation; the DB drops it one reload after retiring it, or on close.
 	db := rs.db.CopyWithCacheSize(0)
 	info := rs.commitInfoFromDB(db)
-	rs.replaceQuerySnapshot(newQuerySnapshot(db, info, rs.stores))
+	rs.replaceQuerySnapshot(&versionView{pinnedDB: newPinnedDB(db, info), mounted: rs.stores})
 	return info
 }
 
@@ -163,7 +158,7 @@ func (rs *Store) sdkCommitInfo(info *memiavl.CommitInfo) *types.CommitInfo {
 
 // replaceQuerySnapshot publishes snap (nil to unpublish) and drops the slot's
 // reference on the previous one; readers still holding it keep it mapped.
-func (rs *Store) replaceQuerySnapshot(snap *querySnapshot) {
+func (rs *Store) replaceQuerySnapshot(snap *versionView) {
 	if old := rs.querySnapshot.Swap(snap); old != nil {
 		old.releaseLogged(rs.logger)
 	}
@@ -171,7 +166,7 @@ func (rs *Store) replaceQuerySnapshot(snap *querySnapshot) {
 
 // acquireQuerySnapshot returns the published snapshot with a reference the
 // caller must release, or nil when none is published.
-func (rs *Store) acquireQuerySnapshot() *querySnapshot {
+func (rs *Store) acquireQuerySnapshot() *versionView {
 	for {
 		snap := rs.querySnapshot.Load()
 		if snap == nil {
@@ -349,7 +344,7 @@ func (rs *Store) CacheMultiStore() types.CacheMultiStore {
 	return cachemulti.NewStore(stores, nil, nil, nil)
 }
 
-func (rs *Store) cacheMultiStoreFromView(view versionView) types.CacheMultiStore {
+func (rs *Store) cacheMultiStoreFromView(view *versionView) types.CacheMultiStore {
 	closer := newQueryCloser(view.release, rs.logger)
 	stores := make(map[types.StoreKey]types.CacheWrapper)
 
@@ -386,30 +381,24 @@ func (rs *Store) CacheMultiStoreWithVersion(version int64) (types.CacheMultiStor
 	return rs.cacheMultiStoreFromView(view), nil
 }
 
-// versionView pins one committed DB for reads; call release exactly once.
-type versionView struct {
-	*pinnedDB
-	mounted map[types.StoreKey]types.CommitStore
-}
-
 // openVersion pins the published snapshot when version is 0 or its height, or a cached
 // DB for an older retained height; any other height is an error.
-func (rs *Store) openVersion(version int64) (versionView, error) {
+func (rs *Store) openVersion(version int64) (*versionView, error) {
 	snap := rs.acquireQuerySnapshot()
 	if snap == nil {
-		return versionView{}, errors.Wrap(sdkerrors.ErrInvalidRequest, "store is not loaded")
+		return nil, errors.Wrap(sdkerrors.ErrInvalidRequest, "store is not loaded")
 	}
 	latest := snap.commitInfo.Version
 	if version == 0 || version == latest {
-		return versionView{pinnedDB: &snap.pinnedDB, mounted: snap.stores}, nil
+		return snap, nil
 	}
-	mounted, earliest := snap.stores, rs.earliestVersion(snap.db)
+	mounted, earliest := snap.mounted, rs.earliestVersion(snap.db)
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
 	snap.releaseLogged(rs.logger)
 	// reject before borrowing so an unservable height never waits for a load slot; with earliest
 	// unreadable (0), a pruned height falls through to a load that rejects it.
 	if version < earliest || version > latest {
-		return versionView{}, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d is outside the retained range %d..%d", version, earliest, latest)
+		return nil, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d is outside the retained range %d..%d", version, earliest, latest)
 	}
 	pinned, err := rs.historicalDBCache.borrow(version, func() (*pinnedDB, error) {
 		db, err := loadAtVersion(rs.dir, rs.opts, rs.chainId, version)
@@ -419,9 +408,9 @@ func (rs *Store) openVersion(version int64) (versionView, error) {
 		return newPinnedDB(db, rs.commitInfoFromDB(db)), nil
 	})
 	if err != nil {
-		return versionView{}, err
+		return nil, err
 	}
-	return versionView{pinnedDB: pinned, mounted: mounted}, nil
+	return &versionView{pinnedDB: pinned, mounted: mounted}, nil
 }
 
 // GetStore Implements interface MultiStore

@@ -193,9 +193,7 @@ func (c *historicalDBCache) evictBelow(earliest int64) {
 	c.mu.Lock()
 	evicted := c.evictLocked(func(e historicalDBEntry) bool { return e.version < earliest })
 	c.mu.Unlock()
-	if err := c.releaseAll(evicted...); err != nil {
-		c.logger.Error("failed to close pruned historical DB", "err", err)
-	}
+	c.releaseLogged(evicted...)
 }
 
 func evictAll(historicalDBEntry) bool { return true }
