@@ -16,6 +16,7 @@ import (
 	"github.com/cosmos/iavl/keyformat"
 	"github.com/crypto-org-chain/cronos-store/memiavl"
 	"github.com/crypto-org-chain/cronos-store/versiondb/extsort"
+	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
 	"github.com/linxGnu/grocksdb"
 	"github.com/spf13/cobra"
 
@@ -79,6 +80,14 @@ func RestoreAppDBCmd(opts Options) *cobra.Command {
 			var lastestVersion int64
 			var storeInfos []storetypes.StoreInfo
 			snapshots := make([]*memiavl.Snapshot, len(stores))
+			// deferred before the pool so it runs after StopAndWait, once no task reads the snapshots
+			defer func() {
+				for _, snapshot := range snapshots {
+					if snapshot != nil {
+						snapshot.Close()
+					}
+				}
+			}()
 			for i, store := range stores {
 				path := filepath.Join(snapshotDir, store)
 				snapshot, err := memiavl.OpenSnapshot(path)
@@ -109,9 +118,7 @@ func RestoreAppDBCmd(opts Options) *cobra.Command {
 				store := stores[i]
 				snapshot := snapshots[i]
 				group.Submit(func() error {
-					defer snapshot.Close()
-
-					sstWriter := newIAVLSSTFileWriter(opts.AppRocksDBOptions)
+					sstWriter := tsrocksdb.NewSSTFileWriter(opts.AppRocksDBOptions(true))
 					defer sstWriter.Destroy()
 
 					return oneStore(sstWriter, store, snapshot, iavlDir, sstFileSizeTarget, sorterChunkSize)
@@ -140,7 +147,10 @@ func RestoreAppDBCmd(opts Options) *cobra.Command {
 			defer ingestOpts.Destroy()
 			ingestOpts.SetMoveFiles(true)
 
-			db, err := grocksdb.OpenDb(opts.AppRocksDBOptions(false), iavlDir)
+			dbOpts := opts.AppRocksDBOptions(false)
+			// deferred first so it runs after db.Close
+			defer dbOpts.Destroy()
+			db, err := grocksdb.OpenDb(dbOpts, iavlDir)
 			if err != nil {
 				return errors.Wrap(err, "open iavl db fail")
 			}
@@ -170,7 +180,7 @@ func RestoreAppDBCmd(opts Options) *cobra.Command {
 }
 
 // oneStore process a single store, can run in parallel with other stores,
-func oneStore(sstWriter *grocksdb.SSTFileWriter, store string, snapshot *memiavl.Snapshot, sstDir string, sstFileSizeTarget, sorterChunkSize uint64) error {
+func oneStore(sstWriter *tsrocksdb.SSTFileWriter, store string, snapshot *memiavl.Snapshot, sstDir string, sstFileSizeTarget, sorterChunkSize uint64) error {
 	prefix := []byte(fmt.Sprintf(storeKeyPrefix, store))
 
 	inputChan, outputChan := extsort.Spawn(sstDir, extsort.Options{
@@ -263,11 +273,6 @@ func writeMetadata(db *grocksdb.DB, cInfo *storetypes.CommitInfo) error {
 	return db.Put(writeOpts, []byte(latestVersionKey), bz)
 }
 
-func newIAVLSSTFileWriter(rocksdbOpts func(bool) *grocksdb.Options) *grocksdb.SSTFileWriter {
-	envOpts := grocksdb.NewDefaultEnvOptions()
-	return grocksdb.NewSSTFileWriter(envOpts, rocksdbOpts(true))
-}
-
 // encodeNode encodes the node in the same way as the existing iavl implementation.
 func encodeNode(w io.Writer, node memiavl.PersistedNode) error {
 	var buf [binary.MaxVarintLen64]byte
@@ -286,7 +291,7 @@ func encodeNode(w io.Writer, node memiavl.PersistedNode) error {
 		return err
 	}
 
-	// Unlike writeHashBytes, key is written for inner nodes.
+	// Unlike appendHashPreimage, key is written for inner nodes.
 	if err := memiavl.EncodeBytes(w, node.Key()); err != nil {
 		return err
 	}

@@ -2,6 +2,20 @@
 
 ## UNRELEASED
 
+- [#170](https://github.com/crypto-org-chain/cronos-store/pull/170) fix(versiondb): fix changeset dump flags and read dump-versiondb history in windows (CLI breaking: `to-versiondb` requires `--store`, and invalid versions, zlib levels, store lists and store names are errors)
+- [#164](https://github.com/crypto-org-chain/cronos-store/pull/164) perf(store): reuse cached historical DBs in CacheMultiStoreWithVersion
+- [#171](https://github.com/crypto-org-chain/cronos-store/pull/171) fix(versiondb): free RocksDB options leaked by NewVersionDBOpts and NewStore (API breaking: `AppRocksDBOptions` must return new options on each call)
+- [#166](https://github.com/crypto-org-chain/cronos-store/pull/166) perf(versiondb): cut allocations and cgo calls on tsrocksdb reads and writes
+- [#163](https://github.com/crypto-org-chain/cronos-store/pull/163) perf(versiondb): use a native timestamp comparator
+- [#165](https://github.com/crypto-org-chain/cronos-store/pull/165) build(deps): bump grocksdb to v1.11.1 and RocksDB to v11.1.2 (requires RocksDB >= 11.1)
+- [#168](https://github.com/crypto-org-chain/cronos-store/pull/168) perf(memiavl): walk persisted leaves by index in the iterator
+- [#167](https://github.com/crypto-org-chain/cronos-store/pull/167) perf(memiavl): keep the MemNode hash inline and hash without allocations
+- [#106](https://github.com/crypto-org-chain/cronos-store/pull/106) fix(memiavl): reject metadata with no commit info and cache a snapshot-0 marker instead of the initial-version fallback (a writable Load recreates snapshot-0 if its metadata was torn before any commit)
+- [#102](https://github.com/crypto-org-chain/cronos-store/pull/102) fix(store): serve latest-height reads from a copy-on-write snapshot (API breaking: memiavl copies must be closed, and DB copies are read-only)
+- [#159](https://github.com/crypto-org-chain/cronos-store/pull/159) fix(store): tolerate missing memiavl trees in store upgrades
+- [#158](https://github.com/crypto-org-chain/cronos-store/pull/158) fix(memiavlstore): return an error instead of panicking when a query proof can't be built
+- [#154](https://github.com/crypto-org-chain/cronos-store/pull/154) feat: upgrade to cosmos-sdk v0.55 (fork release/v0.55.x)
+- [#155](https://github.com/crypto-org-chain/cronos-store/pull/155) ci: build rocksdb with FAIL_ON_WARNINGS=OFF
 - [#150](https://github.com/crypto-org-chain/cronos-store/pull/150) fix(memiavl): bound WAL catch-up waits and latch sync WAL write errors
 - [#138](https://github.com/crypto-org-chain/cronos-store/pull/138) feat(versiondb): add compact-versiondb command with rate limit
 - [#144](https://github.com/crypto-org-chain/cronos-store/pull/144) fix(memiavl): delete newer snapshots before cutting back the WAL on rollback

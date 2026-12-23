@@ -2,6 +2,7 @@ package memiavl
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -9,6 +10,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"sync/atomic"
 )
 
 const (
@@ -50,12 +53,16 @@ type Snapshot struct {
 
 	// nil means empty snapshot
 	root *PersistedNode
+
+	// trees sharing this snapshot: the opener's one plus one per Tree.Copy; the
+	// last Close unmaps the files.
+	refs atomic.Int32
 }
 
 func NewEmptySnapshot(version uint32) *Snapshot {
-	return &Snapshot{
-		version: version,
-	}
+	snapshot := &Snapshot{version: version}
+	snapshot.refs.Store(1)
+	return snapshot
 }
 
 // OpenSnapshot parse the version number and the root node index from metadata file,
@@ -150,6 +157,7 @@ func OpenSnapshot(snapshotDir string) (snapshot *Snapshot, err error) {
 		nodesLayout:  nodesData,
 		leavesLayout: leavesData,
 	}
+	snapshot.refs.Store(1)
 
 	if nodesLen > 0 {
 		snapshot.root = &PersistedNode{
@@ -168,8 +176,13 @@ func OpenSnapshot(snapshotDir string) (snapshot *Snapshot, err error) {
 	return snapshot, nil
 }
 
-// Close closes the file and mmap handles, clears the buffers.
+// Close drops one reference; the last one closes the file and mmap handles and
+// clears the buffers.
 func (snapshot *Snapshot) Close() error {
+	if snapshot.refs.Add(-1) > 0 {
+		return nil
+	}
+
 	var errs []error
 
 	if snapshot.nodesMap != nil {
@@ -183,7 +196,7 @@ func (snapshot *Snapshot) Close() error {
 	}
 
 	// reset to an empty tree
-	*snapshot = *NewEmptySnapshot(snapshot.version)
+	*snapshot = Snapshot{version: snapshot.version}
 	return errors.Join(errs...)
 }
 
@@ -289,6 +302,13 @@ func (snapshot *Snapshot) LeafKeyValue(index uint32) ([]byte, []byte) {
 	length = uint64(binary.LittleEndian.Uint32(snapshot.kvs[offset:]))
 	offset += 4
 	return key, snapshot.kvs[offset : offset+length]
+}
+
+// searchLeaf returns the first leaf index in [low, high) whose key is >= key, or high if none is.
+func (snapshot *Snapshot) searchLeaf(low, high uint32, key []byte) uint32 {
+	return low + uint32(sort.Search(int(high-low), func(i int) bool {
+		return bytes.Compare(snapshot.LeafKey(low+uint32(i)), key) >= 0
+	}))
 }
 
 // Export exports the nodes from snapshot file sequentially, more efficient than a post-order traversal.

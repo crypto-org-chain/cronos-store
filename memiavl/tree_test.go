@@ -3,8 +3,10 @@ package memiavl
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strconv"
 	"testing"
+	"unsafe"
 
 	db "github.com/cosmos/cosmos-db"
 	"github.com/cosmos/iavl"
@@ -196,6 +198,30 @@ func TestRootHashes(t *testing.T) {
 	}
 }
 
+func TestRootHashMatchesIAVLForLongKeys(t *testing.T) {
+	// at version 1, a leaf preimage outgrows the 256-byte hash scratch buffer from key length 219.
+	for _, keyLen := range []int{1, 218, 219, 300, 4096} {
+		t.Run(fmt.Sprintf("key%d", keyLen), func(t *testing.T) {
+			var changes ChangeSet
+			for i := 0; i < 5; i++ {
+				key := bytes.Repeat([]byte{byte('a' + i)}, keyLen)
+				changes.Pairs = append(changes.Pairs, &KVPair{Key: key, Value: bytes.Repeat([]byte{'v'}, keyLen)})
+			}
+
+			refTree := iavl.NewMutableTree(wrapper.NewDBWrapper(db.NewMemDB()), 0, true, log.NewNopLogger())
+			require.NoError(t, applyChangeSetRef(refTree, changes))
+			refHash, _, err := refTree.SaveVersion()
+			require.NoError(t, err)
+
+			tree := New(0)
+			tree.ApplyChangeSet(changes)
+			hash, _, err := tree.SaveVersion(true)
+			require.NoError(t, err)
+			require.Equal(t, refHash, hash)
+		})
+	}
+}
+
 func TestRootHashesInitialVersion(t *testing.T) {
 	tree := NewWithInitialVersion(uint32(IAVLInitialVersion), 0)
 
@@ -227,6 +253,25 @@ func TestNewKey(t *testing.T) {
 
 	// check root node's key is changed
 	require.Equal(t, []byte("key-3"), tree.root.Key())
+}
+
+func TestRootHashSurvivesInPlaceMutation(t *testing.T) {
+	tree := New(0)
+	tree.set([]byte("a"), []byte("1"))
+	first := tree.RootHash()
+	expected := bytes.Clone(first)
+
+	// the root is newer than cowVersion, so this set mutates it in place and rehashes it
+	tree.set([]byte("a"), []byte("2"))
+	require.NotEqual(t, expected, tree.RootHash())
+	require.Equal(t, expected, first)
+}
+
+func TestMemNodeFitsSizeClass(t *testing.T) {
+	if strconv.IntSize != 64 {
+		t.Skip("size class only holds on 64-bit platforms")
+	}
+	require.Equal(t, uintptr(128), unsafe.Sizeof(MemNode{}))
 }
 
 func TestEmptyTree(t *testing.T) {
@@ -301,11 +346,7 @@ func TestGetByIndex(t *testing.T) {
 	}
 
 	// test persisted tree
-	dir := t.TempDir()
-	require.NoError(t, tree.WriteSnapshot(dir))
-	snapshot, err := OpenSnapshot(dir)
-	require.NoError(t, err)
-	ptree := NewFromSnapshot(snapshot, true, 0)
+	ptree := NewFromSnapshot(openTestSnapshot(t, tree), true, 0)
 	defer ptree.Close()
 
 	for i, pair := range changes.Pairs {
@@ -316,6 +357,26 @@ func TestGetByIndex(t *testing.T) {
 		k, v := ptree.GetByIndex(idx)
 		require.Equal(t, pair.Key, k)
 		require.Equal(t, pair.Value, v)
+	}
+
+	// -(1<<32)+5 truncates to 5 as uint32, so only the negative check rejects it
+	outOfRange := []int64{-1, -(1 << 32) + 5, 20, math.MaxUint32}
+	requireNoLeafAt(t, tree, outOfRange...)
+	requireNoLeafAt(t, ptree, outOfRange...)
+
+	// an in-memory root over a persisted right subtree: an index past the root's size must not read outside that subtree
+	ptree.ApplyChangeSet(ChangeSet{Pairs: []*KVPair{{Key: changes.Pairs[0].Key, Delete: true}}})
+	requireNoLeafAt(t, ptree, 19, math.MaxUint32)
+	k, _ := ptree.GetByIndex(18)
+	require.Equal(t, changes.Pairs[19].Key, k)
+}
+
+func requireNoLeafAt(t *testing.T, tree *Tree, indices ...int64) {
+	t.Helper()
+	for _, index := range indices {
+		k, v := tree.GetByIndex(index)
+		require.Nil(t, k, "index %d", index)
+		require.Nil(t, v, "index %d", index)
 	}
 }
 

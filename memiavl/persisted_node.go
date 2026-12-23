@@ -3,7 +3,6 @@ package memiavl
 import (
 	"bytes"
 	"crypto/sha256"
-	"sort"
 )
 
 const (
@@ -164,55 +163,49 @@ func (node PersistedNode) Mutate(version, _ uint32) *MemNode {
 	}
 }
 
+// Get returns the value of key, or nil if absent, and the offset of the first leaf >= key, in [0, leaf count].
 func (node PersistedNode) Get(key []byte) ([]byte, uint32) {
-	var start, count uint32
+	start, count := node.leafRange()
+	leaf := node.snapshot.searchLeaf(start, start+count, key)
+	if leaf < start+count {
+		if leafKey, value := node.snapshot.LeafKeyValue(leaf); bytes.Equal(leafKey, key) {
+			return value, leaf - start
+		}
+	}
+	return nil, leaf - start
+}
+
+// leavesIn returns the leaf indices [low, high) of the subtree's leaves inside [start, end); nil bounds are open.
+func (node PersistedNode) leavesIn(start, end []byte) (low, high uint32) {
+	first, count := node.leafRange()
+	low, high = first, first+count
+	// edge checks first: subtrees fully inside the range skip the binary search
+	if start != nil && bytes.Compare(node.snapshot.LeafKey(low), start) < 0 {
+		low = node.snapshot.searchLeaf(low, high, start)
+	}
+	if end != nil && bytes.Compare(node.snapshot.LeafKey(high-1), end) >= 0 {
+		high = node.snapshot.searchLeaf(low, high, end)
+	}
+	return low, high
+}
+
+// leafRange returns the first leaf index and the leaf count, which is always at least one.
+func (node PersistedNode) leafRange() (start, count uint32) {
 	if node.isLeaf {
-		start = node.index
-		count = 1
-	} else {
-		data := node.branchNode()
-		preTrees := uint32(data.PreTrees())
-		count = data.Size()
-		start = getStartLeaf(node.index, count, preTrees)
+		return node.index, 1
 	}
-
-	// binary search in the leaf node array
-	i := uint32(sort.Search(int(count), func(i int) bool {
-		leafKey := node.snapshot.LeafKey(start + uint32(i))
-		return bytes.Compare(leafKey, key) >= 0
-	}))
-
-	leaf := i + start
-	if leaf >= start+count {
-		// return the next index if the key is greater than all keys in the node
-		return nil, i
-	}
-
-	nodeKey, value := node.snapshot.LeafKeyValue(leaf)
-	if !bytes.Equal(nodeKey, key) {
-		return nil, i
-	}
-
-	return value, i
+	data := node.branchNode()
+	count = data.Size()
+	return getStartLeaf(node.index, count, uint32(data.PreTrees())), count
 }
 
 func (node PersistedNode) GetByIndex(leafIndex uint32) ([]byte, []byte) {
-	if node.isLeaf {
-		if leafIndex != 0 {
-			return nil, nil
-		}
-		return node.snapshot.LeafKeyValue(node.index)
-	}
-	data := node.branchNode()
-	preTrees := uint32(data.PreTrees())
-	startLeaf := getStartLeaf(node.index, data.Size(), preTrees)
-	endLeaf := getEndLeaf(node.index, preTrees)
-
-	i := startLeaf + leafIndex
-	if i > endLeaf {
+	start, count := node.leafRange()
+	// compare before adding, so a huge leafIndex cannot wrap into another subtree's leaves
+	if leafIndex >= count {
 		return nil, nil
 	}
-	return node.snapshot.LeafKeyValue(i)
+	return node.snapshot.LeafKeyValue(start + leafIndex)
 }
 
 // getStartLeaf returns the index of the first leaf in the node.

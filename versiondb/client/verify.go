@@ -69,6 +69,16 @@ func VerifyChangeSetCmd(defaultStores []string) *cobra.Command {
 
 			changeSetDir := args[0]
 
+			mtree := memiavl.NewEmptyMultiTree(0, 0, chainId)
+			if len(loadSnapshot) > 0 {
+				mtree, err = memiavl.LoadMultiTree(loadSnapshot, true, 0, chainId)
+				if err != nil {
+					return err
+				}
+			}
+			// deferred before the pool so it runs after StopAndWait, once no task reads the trees
+			defer mtree.Close()
+
 			// create fixed size task pool with big enough buffer.
 			pool := pond.New(concurrency, 0)
 			defer pool.StopAndWait()
@@ -79,15 +89,6 @@ func VerifyChangeSetCmd(defaultStores []string) *cobra.Command {
 				storeInfosLock sync.Mutex
 			)
 			storeInfos := []storetypes.StoreInfo{}
-
-			mtree := memiavl.NewEmptyMultiTree(0, 0, chainId)
-			if len(loadSnapshot) > 0 {
-				var err error
-				mtree, err = memiavl.LoadMultiTree(loadSnapshot, true, 0, chainId)
-				if err != nil {
-					return err
-				}
-			}
 
 			for _, store := range stores {
 				tree := mtree.TreeByName(store)

@@ -1,6 +1,8 @@
 package client
 
 import (
+	"fmt"
+
 	"github.com/cosmos/iavl"
 	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
 	"github.com/spf13/cobra"
@@ -15,6 +17,9 @@ func ChangeSetToVersionDBCmd() *cobra.Command {
 			store, err := cmd.Flags().GetString(flagStore)
 			if err != nil {
 				return err
+			}
+			if err := checkStoreName(store); err != nil {
+				return fmt.Errorf("--%s: %w", flagStore, err)
 			}
 
 			versionDB, err := tsrocksdb.NewStore(args[0])
@@ -48,6 +53,9 @@ func ChangeSetToVersionDBCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().String(flagStore, "", "store name, the keys are prefixed with \"s/k:{store}/\"")
+	cmd.Flags().String(flagStore, "", "store name, the keys are prefixed with \"s/k:{store}/\", required")
+	if err := cmd.MarkFlagRequired(flagStore); err != nil {
+		panic(err)
+	}
 	return cmd
 }
