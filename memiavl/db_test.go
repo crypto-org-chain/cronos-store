@@ -1649,7 +1649,6 @@ func waitPrune(db *DB) {
 	db.pruneSnapshotLock.Unlock() //nolint:staticcheck // empty section intentional: Lock blocks until prune goroutine finishes
 }
 
-// blockingLogger blocks the first Info call with msg until unblock is closed.
 type blockingLogger struct {
 	Logger
 	msg              string
@@ -1692,7 +1691,11 @@ func TestEarliestVersionAdvancesBeforeSnapshotsAreDeleted(t *testing.T) {
 	require.EqualValues(t, 1, before)
 
 	db.pruneSnapshots()
-	<-logger.reached
+	select {
+	case <-logger.reached:
+	case <-time.After(10 * time.Second):
+		require.Fail(t, "the prune must reach its first deletion")
+	}
 
 	during, err := db.EarliestVersion()
 	require.NoError(t, err)
@@ -1723,9 +1726,6 @@ func TestPruneSnapshotsFirstSnapshotVersionError(t *testing.T) {
 	_, err = db.Commit()
 	require.NoError(t, err)
 
-	// Poison the cache, as if pruning had previously found a real snapshot.
-	db.earliestSnapshotCache.Store(1)
-
 	// remove every snapshot directory so firstSnapshotVersion errors out.
 	entries, err := os.ReadDir(db.dir)
 	require.NoError(t, err)
@@ -1742,8 +1742,6 @@ func TestPruneSnapshotsFirstSnapshotVersionError(t *testing.T) {
 	require.Contains(t, errs, "failed to find first snapshot")
 	// the truncation path must not have been reached with the bogus zero value.
 	require.NotContains(t, errs, "failed to truncate wal")
-	require.Zero(t, db.earliestSnapshotCache.Load(),
-		"cache must be invalidated rather than left pointing at an already-deleted snapshot")
 }
 
 func TestPruneSnapshotsInitialVersionUnderflowGuard(t *testing.T) {

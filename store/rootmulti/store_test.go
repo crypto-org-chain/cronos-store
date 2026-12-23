@@ -612,7 +612,6 @@ func commitUntilPruned(t *testing.T, rs *Store, above int64) {
 	}, 10*time.Second, time.Millisecond, "old snapshots must be pruned")
 }
 
-// holdLoadSlots takes every load slot until the returned func or the test's cleanup runs.
 func holdLoadSlots(t *testing.T, cache *historicalDBCache) func() {
 	t.Helper()
 	for range cap(cache.loadSem) {
@@ -704,7 +703,14 @@ func TestHeightPrunedWhileQueuedForLoadIsInvalid(t *testing.T) {
 		return rs.historicalDBCache.loading[height] != nil
 	}, 10*time.Second, time.Millisecond, "the query must pass the range check before the prune")
 	commitUntilPruned(t, rs, height)
-	require.NoError(t, rs.db.WaitAsyncCommit())
+	// the earliest version advances before the files go, and until then a load still succeeds.
+	require.Eventually(t, func() bool {
+		db, err := loadAtVersion(rs.dir, rs.opts, rs.chainId, height)
+		if err == nil {
+			require.NoError(t, db.Close())
+		}
+		return err != nil
+	}, 10*time.Second, time.Millisecond, "the pruned snapshot must be deleted")
 	release()
 
 	require.ErrorIs(t, <-errCh, sdkerrors.ErrInvalidHeight)

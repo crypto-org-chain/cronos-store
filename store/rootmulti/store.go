@@ -409,8 +409,9 @@ func (rs *Store) openVersion(version int64) (*versionView, error) {
 	})
 	if err != nil {
 		// a prune can pass the height while its load is queued or running.
-		if earliest := rs.EarliestVersion(); version < earliest {
-			return nil, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d was pruned while loading, earliest is %d: %s", version, earliest, err)
+		if current := rs.EarliestVersion(); version < current {
+			rs.logger.Info("height was pruned while loading", "height", version, "earliest", current, "err", err)
+			return nil, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d was pruned, earliest is %d", version, current)
 		}
 		return nil, err
 	}
