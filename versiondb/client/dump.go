@@ -2,7 +2,6 @@ package client
 
 import (
 	"bufio"
-	"bytes"
 	"compress/zlib"
 	"context"
 	"encoding/binary"
@@ -13,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/alitto/pond"
@@ -33,6 +33,9 @@ import (
 
 const DefaultChunkSize = 1000000
 
+// defaultVersionsPerPass bounds dump-versiondb's memory to the writes of this many versions per store.
+const defaultVersionsPerPass = 100
+
 func DumpChangeSetCmd(opts Options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "dump outDir",
@@ -44,26 +47,21 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
-			db, err := opts.OpenReadOnlyDB(ctx.Viper.GetString(flags.FlagHome), server.GetAppDBBackend(ctx.Viper))
+			versions, err := parseVersionRange(cmd)
+			if err != nil {
+				return err
+			}
+			chunkSize, err := getPositiveIntFlag(cmd, flagChunkSize)
+			if err != nil {
+				return err
+			}
+			concurrency, err := getPositiveIntFlag(cmd, flagConcurrency)
 			if err != nil {
 				return err
 			}
 
 			cacheSize := cast.ToInt(ctx.Viper.Get(server.FlagIAVLCacheSize))
-
-			startVersion, err := cmd.Flags().GetInt64(flagStartVersion)
-			if err != nil {
-				return err
-			}
-			endVersion, err := cmd.Flags().GetInt64(flagEndVersion)
-			if err != nil {
-				return err
-			}
-			chunkSize, err := cmd.Flags().GetInt(flagChunkSize)
-			if err != nil {
-				return err
-			}
-			zlibLevel, err := cmd.Flags().GetInt(flagZlibLevel)
+			zlibLevel, err := getZlibLevelFlag(cmd)
 			if err != nil {
 				return err
 			}
@@ -71,29 +69,31 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			outDir := args[0]
-			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
-				return err
-			}
 			iavlVersion, err := cmd.Flags().GetInt(flagIAVLVersion)
 			if err != nil {
 				return err
 			}
-			concurrency, err := cmd.Flags().GetInt(flagConcurrency)
+
+			db, err := opts.OpenReadOnlyDB(ctx.Viper.GetString(flags.FlagHome), server.GetAppDBBackend(ctx.Viper))
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+
+			out := cmd.OutOrStdout()
+			// no checkNonEmpty: an empty range, such as an incremental export at the chain tip, exports nothing and exits 0
+			versions, err = versions.resolve(out, func() (int64, error) {
+				// use the latest version of the first store for all stores
+				prefix := []byte(fmt.Sprintf(tsrocksdb.StorePrefixTpl, stores[0]))
+				return iavl.NewMutableTree(iavldb.NewWrapper(dbm.NewPrefixDB(db, prefix)), 0, true, log.NewNopLogger()).LoadVersion(0)
+			})
 			if err != nil {
 				return err
 			}
 
-			if endVersion == 0 {
-				// use the latest version of the first store for all stores
-				prefix := []byte(fmt.Sprintf(tsrocksdb.StorePrefixTpl, stores[0]))
-				tree := iavl.NewMutableTree(iavldb.NewWrapper((dbm.NewPrefixDB(db, prefix))), 0, true, log.NewNopLogger())
-				latestVersion, err := tree.LoadVersion(0)
-				if err != nil {
-					return err
-				}
-				endVersion = latestVersion + 1
-				fmt.Println("end version not specified, default to latest version + 1,", endVersion)
+			outDir := args[0]
+			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
+				return err
 			}
 
 			// create fixed size task pool with big enough buffer.
@@ -102,7 +102,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 
 			// we handle multiple stores sequentially, because different stores don't share much in db, handle concurrently reduces cache efficiency.
 			for _, store := range stores {
-				fmt.Println("begin store", store)
+				fmt.Fprintln(out, "begin store", store)
 
 				// find the first version in the db, reading raw db because no public api for it.
 				prefix := []byte(fmt.Sprintf(tsrocksdb.StorePrefixTpl, store))
@@ -112,12 +112,10 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 				}
 				if storeStartVersion == 0 {
 					// store not exists
-					fmt.Println("skip empty store")
+					fmt.Fprintln(out, "skip empty store")
 					continue
 				}
-				if startVersion > storeStartVersion {
-					storeStartVersion = startVersion
-				}
+				storeStartVersion = max(storeStartVersion, versions.Start)
 
 				// share the iavl tree between tasks to reuse the node cache
 				iavlTreePool := sync.Pool{
@@ -129,16 +127,11 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 
 				// first split work load into chunks
 				var chunks []chunk
-				for i := storeStartVersion; i < endVersion; i += int64(chunkSize) {
-					end := i + int64(chunkSize)
-					if end > endVersion {
-						end = endVersion
-					}
-
+				for c := range (Range{Start: storeStartVersion, End: versions.End}).chunks(chunkSize) {
 					var taskFiles []string
 					group, _ := pool.GroupContext(context.Background())
 					// then split each chunk according to number of workers, the results will be concatenated into a single chunk file
-					for _, workRange := range splitWorkLoad(concurrency, Range{Start: i, End: end}) {
+					for _, workRange := range splitWorkLoad(concurrency, c) {
 						taskFile := filepath.Join(outDir, fmt.Sprintf("tmp-%s-%d.snappy", store, workRange.Start))
 						group.Submit(func() error {
 							tree := iavlTreePool.Get().(*iavl.ImmutableTree)
@@ -150,7 +143,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 					}
 
 					chunks = append(chunks, chunk{
-						store: store, beginVersion: i, taskFiles: taskFiles, taskGroup: group,
+						store: store, beginVersion: c.Start, taskFiles: taskFiles, taskGroup: group,
 					})
 				}
 
@@ -165,8 +158,7 @@ func DumpChangeSetCmd(opts Options) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64(flagStartVersion, 0, "The start version")
-	cmd.Flags().Int64(flagEndVersion, 0, "The end version, exclusive, default to latestVersion+1")
+	addVersionRangeFlags(cmd, dumpStartVersionUsage, dumpEndVersionUsage)
 	cmd.Flags().Int(flagConcurrency, runtime.NumCPU(), "Number concurrent goroutines to parallelize the work")
 	cmd.Flags().Int(server.FlagIAVLCacheSize, 781250, "size of the iavl tree cache")
 	cmd.Flags().Int(flagChunkSize, DefaultChunkSize, "size of the block chunk")
@@ -187,33 +179,21 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
-			outDir := args[0]
-			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
-				return err
-			}
-
-			startVersion, err := cmd.Flags().GetInt64(flagStartVersion)
+			versions, err := parseVersionRange(cmd)
 			if err != nil {
 				return err
 			}
-			endVersion, err := cmd.Flags().GetInt64(flagEndVersion)
+			chunkSize, err := getPositiveIntFlag(cmd, flagChunkSize)
 			if err != nil {
 				return err
 			}
-			chunkSize, err := cmd.Flags().GetInt(flagChunkSize)
-			if err != nil {
-				return err
-			}
-			zlibLevel, err := cmd.Flags().GetInt(flagZlibLevel)
+			zlibLevel, err := getZlibLevelFlag(cmd)
 			if err != nil {
 				return err
 			}
 			stores, err := GetStoresOrDefault(cmd, opts.DefaultStores)
 			if err != nil {
 				return err
-			}
-			if len(stores) == 0 {
-				return fmt.Errorf("no stores")
 			}
 			chainID, err := cmd.Flags().GetString(flagChainId)
 			if err != nil {
@@ -227,23 +207,22 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 			}
 			defer db.Close()
 
+			out := cmd.OutOrStdout()
 			firstVersion, err := db.FirstVersion()
 			if err != nil {
 				return err
 			}
 			if firstVersion == 0 {
-				fmt.Println("memiavl wal is empty, nothing to dump")
+				fmt.Fprintln(out, "memiavl wal is empty, nothing to dump")
 				return nil
 			}
-			if startVersion == 0 || startVersion < firstVersion {
-				startVersion = firstVersion
+			versions.Start = max(versions.Start, firstVersion)
+			versions, err = versions.resolve(out, func() (int64, error) { return db.Version(), nil })
+			if err != nil {
+				return err
 			}
-
-			if endVersion == 0 {
-				endVersion = db.Version() + 1
-			}
-			if endVersion <= startVersion {
-				return fmt.Errorf("invalid version range: %d >= %d", startVersion, endVersion)
+			if err := versions.checkNonEmpty(); err != nil {
+				return err
 			}
 
 			storeFirstVersions, err := db.FirstStoreVersions(stores)
@@ -251,38 +230,38 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 				return err
 			}
 
+			outDir := args[0]
+			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
+				return err
+			}
+
 			for _, store := range stores {
 				tree := db.TreeByName(store)
 				if tree == nil {
-					fmt.Println("skip unknown store", store)
+					fmt.Fprintln(out, "skip unknown store", store)
 					continue
 				}
 
-				storeStart := startVersion
+				storeStart := versions.Start
 				if v, ok := storeFirstVersions[store]; ok && v > storeStart {
 					storeStart = v
 				}
-				if storeStart >= endVersion {
-					fmt.Printf("skip store %s due to empty range\n", store)
+				if storeStart >= versions.End {
+					fmt.Fprintf(out, "skip store %s due to empty range\n", store)
 					continue
 				}
 
-				fmt.Printf("begin store %s from %d to %d\n", store, storeStart, endVersion)
+				fmt.Fprintf(out, "begin store %s from %d to %d\n", store, storeStart, versions.End)
 
 				var chunks []chunk
-				for i := storeStart; i < endVersion; i += int64(chunkSize) {
-					end := i + int64(chunkSize)
-					if end > endVersion {
-						end = endVersion
-					}
-
-					taskFile := filepath.Join(outDir, fmt.Sprintf("tmp-%s-%d.snappy", store, i))
-					if err := dumpRangeBlocksMemiavl(taskFile, tree, Range{Start: i, End: end}); err != nil {
+				for c := range (Range{Start: storeStart, End: versions.End}).chunks(chunkSize) {
+					taskFile := filepath.Join(outDir, fmt.Sprintf("tmp-%s-%d.snappy", store, c.Start))
+					if err := dumpRangeBlocksMemiavl(taskFile, tree, c); err != nil {
 						return err
 					}
 
 					chunks = append(chunks, chunk{
-						store: store, beginVersion: i, taskFiles: []string{taskFile},
+						store: store, beginVersion: c.Start, taskFiles: []string{taskFile},
 					})
 				}
 
@@ -296,8 +275,7 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Int64(flagStartVersion, 0, "The start version")
-	cmd.Flags().Int64(flagEndVersion, 0, "The end version, exclusive, default to latestVersion+1")
+	addVersionRangeFlags(cmd, dumpStartVersionUsage, dumpEndVersionUsage)
 	cmd.Flags().Int(flagChunkSize, DefaultChunkSize, "size of the block chunk")
 	cmd.Flags().Int(flagZlibLevel, 6, "level of zlib compression, 0: plain data, 1: fast, 9: best, default: 6, if not 0 the output file name will have .zz extension")
 	cmd.Flags().String(flagStores, "", "list of store names, default to the current store list in application")
@@ -305,22 +283,10 @@ func DumpMemiavlChangeSetCmd(opts Options) *cobra.Command {
 	return cmd
 }
 
-// Range represents a range `[start, end)`
-type Range struct {
-	Start, End int64
-}
-
 func splitWorkLoad(workers int, full Range) []Range {
-	var chunks []Range
-	chunkSize := (full.End - full.Start + int64(workers) - 1) / int64(workers)
-	for i := full.Start; i < full.End; i += chunkSize {
-		end := i + chunkSize
-		if end > full.End {
-			end = full.End
-		}
-		chunks = append(chunks, Range{Start: i, End: end})
-	}
-	return chunks
+	size := (full.End - full.Start + int64(workers) - 1) / int64(workers)
+	// chunks needs at least 1, but size is 0 for an empty range and can wrap negative for a huge --concurrency
+	return slices.Collect(full.chunks(int(max(size, 1))))
 }
 
 func dumpRangeBlocks(outputFile string, tree *iavl.ImmutableTree, blockRange Range) (returnErr error) {
@@ -505,9 +471,8 @@ func getFirstVersion(db dbm.DB, iavlVersion int) (int64, error) {
 	return 0, itr.Error()
 }
 
-// DumpVersionDBChangeSetCmd only dumps write entries; delete entries cannot be retrieved because RocksDB does not support this.
-// Note: Do not use for restore
-// it is only used for checking data write errors, such as https://github.com/crypto-org-chain/cronos/issues/1683
+// DumpVersionDBChangeSetCmd dumps only writes, since it checks for data write errors such as
+// https://github.com/crypto-org-chain/cronos/issues/1683; without deletes its output can't restore a DB.
 func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "dump-versiondb [dir] [outDir]",
@@ -516,58 +481,76 @@ func DumpVersionDBChangeSetCmd(defaultStores []string) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dir := args[0]
 			outDir := args[1]
+			if len(defaultStores) == 0 {
+				return errNoStores
+			}
 
-			startVersion, err := cmd.Flags().GetInt64(flagStartVersion)
+			versions, err := parseVersionRange(cmd)
 			if err != nil {
 				return err
 			}
-			endVersion, err := cmd.Flags().GetInt64(flagEndVersion)
+			versionsPerPass, err := getPositiveIntFlag(cmd, flagVersionsPerPass)
 			if err != nil {
 				return err
 			}
-			versionDB, err := tsrocksdb.NewStore(dir)
+			versionDB, err := tsrocksdb.NewReadOnlyStore(dir, false)
 			if err != nil {
 				return err
 			}
 			defer versionDB.Close()
+
+			out := cmd.OutOrStdout()
+			versions, err = versions.resolve(out, versionDB.GetLatestVersion)
+			if err != nil {
+				return err
+			}
+			if err := versions.checkNonEmpty(); err != nil {
+				return err
+			}
+
 			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
 				return err
 			}
 
 			for _, storeKey := range defaultStores {
-				for version := startVersion; version < endVersion; version++ {
-					fmt.Printf("begin dumping versiondb changeset %s at version %d\n", storeKey, version)
-					pairs, err := versionPairs(versionDB, storeKey, version)
-					if err != nil {
+				for c := range versions.chunks(versionsPerPass) {
+					if err := dumpVersionDBChunk(out, versionDB, storeKey, c, outDir); err != nil {
 						return err
 					}
-					kvsFile := filepath.Join(outDir, fmt.Sprintf("%s-%d", storeKey, version))
-					if err := writeChangeSetFile(kvsFile, version, &iavl.ChangeSet{Pairs: pairs}); err != nil {
-						return err
-					}
-					fmt.Printf("finish dumping versiondb changeset %s at version %d\n", storeKey, version)
 				}
 			}
 			return nil
 		},
 	}
+	addVersionRangeFlags(cmd, dumpStartVersionUsage+", required", dumpEndVersionUsage)
+	cmd.Flags().Int(flagVersionsPerPass, defaultVersionsPerPass, "number of versions read in one pass over a store; memory holds their writes")
+	// every version in the range gets a file per store, so an implicit start of 0 would scan the whole chain
+	if err := cmd.MarkFlagRequired(flagStartVersion); err != nil {
+		panic(err)
+	}
 	return cmd
 }
 
-// versionPairs collects the pairs written exactly at version.
-func versionPairs(versionDB tsrocksdb.Store, storeKey string, version int64) (pairs []*iavl.KVPair, err error) {
-	it, err := versionDB.IteratorAtVersion(storeKey, nil, nil, &version)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, it.Close()) }()
-	for ; it.Valid(); it.Next() {
-		if binary.LittleEndian.Uint64(it.Timestamp()) != uint64(version) {
-			continue
+// dumpVersionDBChunk writes one file per version in r, empty if nothing was written there.
+func dumpVersionDBChunk(out io.Writer, versionDB tsrocksdb.Store, storeKey string, r Range, outDir string) error {
+	writes := make(map[int64][]*iavl.KVPair)
+	if err := versionDB.IterateHistory(storeKey, r.Start, r.End, func(version int64, pair *iavl.KVPair) error {
+		if !pair.Delete {
+			writes[version] = append(writes[version], pair)
 		}
-		pairs = append(pairs, &iavl.KVPair{Key: bytes.Clone(it.Key()), Value: bytes.Clone(it.Value())})
+		return nil
+	}); err != nil {
+		return err
 	}
-	return pairs, nil
+	for version := r.Start; version < r.End; version++ {
+		fmt.Fprintf(out, "begin dumping versiondb changeset %s at version %d\n", storeKey, version)
+		kvsFile := filepath.Join(outDir, fmt.Sprintf("%s-%d", storeKey, version))
+		if err := writeChangeSetFile(kvsFile, version, &iavl.ChangeSet{Pairs: writes[version]}); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "finish dumping versiondb changeset %s at version %d\n", storeKey, version)
+	}
+	return nil
 }
 
 func writeChangeSetFile(name string, version int64, cs *iavl.ChangeSet) (err error) {

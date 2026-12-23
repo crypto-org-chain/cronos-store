@@ -1,8 +1,10 @@
 package client
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/spf13/cobra"
 )
@@ -23,13 +25,34 @@ func ListDefaultStoresCmd(stores []string) *cobra.Command {
 	return cmd
 }
 
+var (
+	errNoStores         = errors.New("no stores")
+	errInvalidStoreName = errors.New("invalid store name")
+)
+
+// checkStoreName applies the rule --stores already implies by splitting on whitespace: a store name is non-empty with no whitespace.
+func checkStoreName(name string) error {
+	if name == "" || strings.ContainsFunc(name, unicode.IsSpace) {
+		return fmt.Errorf("%w: %q", errInvalidStoreName, name)
+	}
+	return nil
+}
+
+// GetStoresOrDefault treats a blank --stores like an unset one, and returns errNoStores if the defaults are empty too.
 func GetStoresOrDefault(cmd *cobra.Command, defaultStores []string) ([]string, error) {
-	stores, err := cmd.Flags().GetString(flagStores)
+	flagValue, err := cmd.Flags().GetString(flagStores)
 	if err != nil {
 		return nil, err
 	}
-	if len(stores) == 0 {
-		return defaultStores, nil
+	return orDefaultStores(strings.Fields(flagValue), defaultStores)
+}
+
+func orDefaultStores(stores, defaultStores []string) ([]string, error) {
+	if len(stores) > 0 {
+		return stores, nil
 	}
-	return strings.Split(stores, " "), nil
+	if len(defaultStores) == 0 {
+		return nil, errNoStores
+	}
+	return defaultStores, nil
 }

@@ -2,8 +2,8 @@
 
 ## UNRELEASED
 
-- [#173](https://github.com/crypto-org-chain/cronos-store/pull/173) refactor(store): open latest and historical reads through one versionView
-- [#169](https://github.com/crypto-org-chain/cronos-store/pull/169) fix(store): reject unservable historical heights before loading
+- [#173](https://github.com/crypto-org-chain/cronos-store/pull/173) fix(store): reject unservable historical heights and open all versioned reads through one versionView
+- [#170](https://github.com/crypto-org-chain/cronos-store/pull/170) fix(versiondb): fix changeset dump flags and read dump-versiondb history in windows (CLI breaking: `to-versiondb` requires `--store`, and invalid versions, zlib levels, store lists and store names are errors)
 - [#164](https://github.com/crypto-org-chain/cronos-store/pull/164) perf(store): reuse cached historical DBs in CacheMultiStoreWithVersion
 - [#171](https://github.com/crypto-org-chain/cronos-store/pull/171) fix(versiondb): free RocksDB options leaked by NewVersionDBOpts and NewStore (API breaking: `AppRocksDBOptions` must return new options on each call)
 - [#166](https://github.com/crypto-org-chain/cronos-store/pull/166) perf(versiondb): cut allocations and cgo calls on tsrocksdb reads and writes
