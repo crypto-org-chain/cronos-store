@@ -1728,6 +1728,8 @@ func removeSnapshots(t *testing.T, dir string) {
 			require.NoError(t, os.RemoveAll(filepath.Join(dir, e.Name())))
 		}
 	}
+	_, err = firstSnapshotVersion(dir)
+	require.Error(t, err)
 }
 
 func TestPruneSnapshotsFirstSnapshotVersionError(t *testing.T) {
@@ -1749,7 +1751,6 @@ func TestPruneSnapshotsFirstSnapshotVersionError(t *testing.T) {
 	_, err = db.Commit()
 	require.NoError(t, err)
 
-	// firstSnapshotVersion errors when no snapshot is left.
 	removeSnapshots(t, db.dir)
 
 	db.pruneSnapshots()
