@@ -1,6 +1,8 @@
 package client
 
 import (
+	"fmt"
+
 	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
 	"github.com/spf13/cobra"
 )
@@ -25,8 +27,14 @@ func FixDataCmd(defaultStores []string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if len(stores) == 0 {
-				stores = defaultStores
+			for _, store := range stores {
+				if err := checkStoreName(store); err != nil {
+					return fmt.Errorf("--%s: %w", FlagStore, err)
+				}
+			}
+			stores, err = orDefaultStores(stores, defaultStores)
+			if err != nil {
+				return err
 			}
 
 			var versionDB tsrocksdb.Store

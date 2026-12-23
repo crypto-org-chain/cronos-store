@@ -80,6 +80,14 @@ func RestoreAppDBCmd(opts Options) *cobra.Command {
 			var lastestVersion int64
 			var storeInfos []storetypes.StoreInfo
 			snapshots := make([]*memiavl.Snapshot, len(stores))
+			// deferred before the pool so it runs after StopAndWait, once no task reads the snapshots
+			defer func() {
+				for _, snapshot := range snapshots {
+					if snapshot != nil {
+						snapshot.Close()
+					}
+				}
+			}()
 			for i, store := range stores {
 				path := filepath.Join(snapshotDir, store)
 				snapshot, err := memiavl.OpenSnapshot(path)
@@ -110,8 +118,6 @@ func RestoreAppDBCmd(opts Options) *cobra.Command {
 				store := stores[i]
 				snapshot := snapshots[i]
 				group.Submit(func() error {
-					defer snapshot.Close()
-
 					sstWriter := tsrocksdb.NewSSTFileWriter(opts.AppRocksDBOptions(true))
 					defer sstWriter.Destroy()
 
