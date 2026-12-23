@@ -27,7 +27,7 @@ type historicalDBCache struct {
 	closed    bool
 	loadSem   chan struct{} // bounds concurrent slow-path loads to maxSize
 	logger    log.Logger
-	releaseDB func(*pinnedDB) error // replaced in tests to observe or block releases
+	releaseDB func(*pinnedDB) error // replaced in tests
 }
 
 // historicalDBLoad is an in-flight load that concurrent misses for the same
@@ -115,11 +115,7 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 	loadErr := errHistoricalDBLoadAborted
 	call.err = errHistoricalDBLoadAborted
 	defer func() {
-		toRelease := c.publish(version, call, db, loadErr)
-		if call.db == nil && db != nil {
-			toRelease = append(toRelease, db) // the load's own reference to a DB nobody got
-		}
-		c.releaseLogged(toRelease...)
+		c.releaseLogged(c.publish(version, call, db, loadErr)...)
 	}()
 
 	// Cap concurrent loads at maxSize so a burst of distinct-version queries
@@ -131,8 +127,8 @@ func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load fun
 }
 
 // publish sets call's result and wakes its waiters, even on panic. It caches db unless the load failed,
-// the cache closed, or the load was invalidated, and returns the DB insert evicted, if any, to release after unlocking c.mu.
-func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *pinnedDB, loadErr error) (evicted []*pinnedDB) {
+// the cache closed, or the load was invalidated, and returns the DBs to release after unlocking c.mu.
+func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *pinnedDB, loadErr error) (toRelease []*pinnedDB) {
 	defer close(call.done) // after the unlock, so waiters never wait on the releases that follow
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -147,16 +143,17 @@ func (c *historicalDBCache) publish(version int64, call *historicalDBLoad, db *p
 		call.err = loadErr
 	case c.closed:
 		call.err = errHistoricalDBCacheClosed
+		toRelease = []*pinnedDB{db} // the load's own reference; no borrower gets this DB
 	case !current:
 		// invalidated mid-load: this DB may map unlinked files, so only its borrowers get it.
 		db.retain(call.waiters)
 		call.db, call.err = db, nil
 	default:
 		db.retain(1 + call.waiters)
-		evicted = c.insert(version, db)
+		toRelease = c.insert(version, db)
 		call.db, call.err = db, nil
 	}
-	return evicted
+	return toRelease
 }
 
 // insert evicts the LRU entry when full and returns its DB, to release after unlocking c.mu. Caller must hold c.mu.

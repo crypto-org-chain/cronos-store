@@ -37,10 +37,7 @@ func TestHistoricalDBCacheReuse(t *testing.T) {
 	var loadCount int32
 	loadFn := func() (*memiavl.DB, error) {
 		atomic.AddInt32(&loadCount, 1)
-		opts := store.opts
-		opts.TargetVersion = uint32(targetVersion)
-		opts.ReadOnly = true
-		return memiavl.Load(store.dir, opts, store.chainId)
+		return store.loaderAt(targetVersion)()
 	}
 
 	// Borrow the DB multiple times.
@@ -81,12 +78,7 @@ func TestHistoricalDBCacheEviction(t *testing.T) {
 	// Track the DBs we borrow.
 	dbs := make([]*pinnedDB, numVersions)
 	for i, v := range versions {
-		db, err := smallCache.borrow(v, pinLoad(func() (*memiavl.DB, error) {
-			opts := store.opts
-			opts.TargetVersion = uint32(v)
-			opts.ReadOnly = true
-			return memiavl.Load(store.dir, opts, store.chainId)
-		}))
+		db, err := smallCache.borrow(v, pinLoad(store.loaderAt(v)))
 		require.NoError(t, err)
 		dbs[i] = db
 		// Release immediately so refs drop to 0.
@@ -127,12 +119,7 @@ func TestHistoricalDBCacheConcurrent(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			v := versions[i%numVersions]
-			db, err := cache.borrow(v, pinLoad(func() (*memiavl.DB, error) {
-				opts := store.opts
-				opts.TargetVersion = uint32(v)
-				opts.ReadOnly = true
-				return memiavl.Load(store.dir, opts, store.chainId)
-			}))
+			db, err := cache.borrow(v, pinLoad(store.loaderAt(v)))
 			if !assert.NoError(t, err, "borrow version %d", v) {
 				return
 			}
@@ -634,15 +621,17 @@ func TestHistoricalDBCacheSurfacesReleaseErrors(t *testing.T) {
 	}{
 		{"close returns it", (*historicalDBCache).close, false},
 		{"invalidate returns it", (*historicalDBCache).invalidate, false},
-		{"evictBelow logs it", func(c *historicalDBCache) error { c.evictBelow(2); return nil }, true},
+		{"evictBelow logs it", func(c *historicalDBCache) error { c.evictBelow(3); return nil }, true},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
-			cache := newHistoricalDBCache(1, log.NewLogger(&logs))
+			cache := newHistoricalDBCache(2, log.NewLogger(&logs))
 			errRelease := stderrors.New("release failed")
-			cache.releaseDB = func(*pinnedDB) error { return errRelease }
+			released := 0
+			cache.releaseDB = func(*pinnedDB) error { released++; return errRelease }
 			cache.insert(1, newPinnedDB(nil, nil))
+			cache.insert(2, newPinnedDB(nil, nil))
 
 			err := tc.drain(cache)
 
@@ -652,6 +641,7 @@ func TestHistoricalDBCacheSurfacesReleaseErrors(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, errRelease)
 			}
+			require.Equal(t, 2, released, "one failed release must not skip the rest")
 			require.Empty(t, cachedVersions(cache))
 		})
 	}
@@ -751,15 +741,7 @@ func TestHistoricalQueryResultSurvivesCacheEviction(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	store.historicalDBCache.mu.Lock()
-	evicted := true
-	for _, e := range store.historicalDBCache.entries {
-		if e.version == versions[0] {
-			evicted = false
-		}
-	}
-	store.historicalDBCache.mu.Unlock()
-	require.True(t, evicted, "version[0]'s entry should have been evicted")
+	require.NotContains(t, cachedVersions(store.historicalDBCache), versions[0], "version[0]'s entry should have been evicted")
 
 	// a result still aliasing the unmapped snapshot faults; make that a failing panic instead of killing the test binary
 	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
