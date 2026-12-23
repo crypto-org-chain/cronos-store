@@ -285,7 +285,8 @@ func TestVerifyLoadedSnapshotAgainstTargetVersion(t *testing.T) {
 func TestVerifySkipsStoreAbsentAtTargetVersion(t *testing.T) {
 	changeSetDir := t.TempDir()
 	snapshotDir := filepath.Join(t.TempDir(), "snapshot")
-	writeStoreChangeSet(t, changeSetDir, fooStore, []int64{1, 2, 3})
+	// foo is new and stops before the target, so it is caught up to 3.
+	writeStoreChangeSet(t, changeSetDir, fooStore, []int64{1})
 	// bar first appears after the target, so it is not part of the state at 3.
 	writeStoreChangeSet(t, changeSetDir, barStore, []int64{10})
 
@@ -326,6 +327,11 @@ func TestNormalizeStores(t *testing.T) {
 			name:      "folds path aliases into one store",
 			stores:    []string{fooStore, "foo/", "./foo", "foo//", barStore},
 			expStores: []string{fooStore, barStore},
+		},
+		{
+			name:   "rejects an empty name",
+			stores: []string{""},
+			expErr: errInvalidStoreName,
 		},
 		{
 			name:   "rejects the current directory",

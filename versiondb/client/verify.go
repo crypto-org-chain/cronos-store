@@ -89,7 +89,6 @@ func VerifyChangeSetCmd(defaultStores []string) *cobra.Command {
 				return fmt.Errorf("loaded snapshot version %d is newer than target version %d", mtree.Version(), targetVersion)
 			}
 
-			// create fixed size task pool.
 			pool := pond.New(concurrency, 0)
 			defer pool.StopAndWait()
 
@@ -185,9 +184,8 @@ func VerifyChangeSetCmd(defaultStores []string) *cobra.Command {
 	return cmd
 }
 
-// replayStore replays one store onto its loaded tree, or a new one, and closes the tree
-// once it is hashed, and written to snapshotDir if set, so --concurrency bounds memory
-// even for trees the loaded snapshot owns. It returns nil for a store absent at the target.
+// replayStore closes the tree, even one mtree owns, so --concurrency bounds memory.
+// It returns nil for a store absent at the target.
 func replayStore(ctx context.Context, mtree *memiavl.MultiTree, store, changeSetDir string, targetVersion int64, snapshotDir string) (_ *storetypes.StoreInfo, err error) {
 	tree := mtree.TreeByName(store)
 	// a loaded store with no change sets still belongs in the app hash.
@@ -327,7 +325,7 @@ func advanceTreeVersion(tree *memiavl.Tree, target int64) error {
 
 // lastCommitID build `CommitID` from a memiavl tree.
 func lastCommitID(tree *memiavl.Tree) storetypes.CommitID {
-	// RootHash clones mmap-ed bytes, so the hash outlives the snapshot.
+	// RootHash never aliases mmap-ed bytes, so the hash outlives the snapshot.
 	return storetypes.CommitID{
 		Version: tree.Version(),
 		Hash:    tree.RootHash(),
