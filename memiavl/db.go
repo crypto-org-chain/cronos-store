@@ -714,6 +714,7 @@ func (db *DB) pruneSnapshots() {
 		// truncate WAL until the earliest remaining snapshot
 		earliestVersion, err := firstSnapshotVersion(db.dir)
 		if err != nil {
+			// the cached earliest version stays valid, since it never names a deleted snapshot.
 			db.logger.Error("failed to find first snapshot", "err", err)
 			return
 		}
