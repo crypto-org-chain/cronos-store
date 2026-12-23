@@ -245,7 +245,7 @@ func (rs *Store) Commit() types.CommitID {
 	}
 
 	info := rs.publishQuerySnapshot()
-	// memiavl prunes in the background, so a pruned height's DB is evicted by the first commit after pruning finishes.
+	// memiavl prunes in the background, so a pruned height's DB is evicted by the first commit after the earliest version advances.
 	rs.historicalDBCache.evictBelow(rs.earliestVersion(rs.db))
 	return info.CommitID()
 }
@@ -396,7 +396,7 @@ func (rs *Store) openVersion(version int64) (*versionView, error) {
 	// a historical load can queue; don't keep the latest generation mapped meanwhile.
 	snap.releaseLogged(rs.logger)
 	// reject before borrowing so an unservable height never waits for a load slot; with earliest
-	// unreadable (0), a pruned height falls through to a load that rejects it.
+	// unreadable (0), a pruned height falls through and fails with the load's own error.
 	if version < earliest || version > latest {
 		return nil, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d is outside the retained range %d..%d", version, earliest, latest)
 	}
