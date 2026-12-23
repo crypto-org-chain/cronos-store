@@ -408,6 +408,10 @@ func (rs *Store) openVersion(version int64) (*versionView, error) {
 		return newPinnedDB(db, rs.commitInfoFromDB(db)), nil
 	})
 	if err != nil {
+		// a prune can pass the height while its load is queued or running.
+		if earliest := rs.EarliestVersion(); version < earliest {
+			return nil, errors.Wrapf(sdkerrors.ErrInvalidHeight, "height %d was pruned while loading, earliest is %d: %s", version, earliest, err)
+		}
 		return nil, err
 	}
 	return &versionView{pinnedDB: pinned, mounted: mounted}, nil
