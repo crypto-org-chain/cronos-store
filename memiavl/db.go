@@ -678,7 +678,6 @@ func (db *DB) pruneSnapshots() {
 
 		counter := db.snapshotKeepRecent
 		earliestKept := currentVersion
-		var pruned []int64
 		if err := traverseSnapshots(db.dir, false, func(version int64) (bool, error) {
 			if version >= currentVersion {
 				// ignore any newer snapshot directories, there could be ongoning snapshot rewrite.
@@ -691,24 +690,21 @@ func (db *DB) pruneSnapshots() {
 				return false, nil
 			}
 
-			pruned = append(pruned, version)
-			return false, nil
-		}); err != nil {
-			db.logger.Error("fail to prune snapshots", "err", err)
-			return
-		}
-
-		if len(pruned) > 0 {
 			// advance before deleting, so readers reject these heights instead of failing to load them.
+			// The scan is newest first, so every kept snapshot has been seen by now.
 			db.earliestSnapshotCache.Store(earliestCacheEntry(earliestKept))
-		}
-		for _, version := range pruned {
+
 			name := snapshotName(version)
 			db.logger.Info("prune snapshot", "name", name)
 
 			if err := atomicRemoveDir(filepath.Join(db.dir, name)); err != nil {
 				db.logger.Error("failed to prune snapshot", "err", err)
 			}
+
+			return false, nil
+		}); err != nil {
+			db.logger.Error("fail to prune snapshots", "err", err)
+			return
 		}
 
 		// truncate WAL until the earliest remaining snapshot
