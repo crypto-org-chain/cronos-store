@@ -4,16 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
-	"fmt"
-	"hash"
-	"io"
-	"sync"
 )
-
-// sha256Pool reuses sha256 hash objects to avoid a heap allocation per HashNode call.
-var sha256Pool = sync.Pool{
-	New: func() any { return sha256.New() },
-}
 
 // Node interface encapsulate the interface of both PersistedNode and MemNode.
 type Node interface {
@@ -25,9 +16,8 @@ type Node interface {
 	Value() []byte
 	Left() Node
 	Right() Node
+	// Hash may alias node or snapshot memory; use SafeHash to retain it.
 	Hash() []byte
-
-	// SafeHash returns byte slice that's safe to retain
 	SafeHash() []byte
 
 	// PersistedNode clone a new node, MemNode modify in place
@@ -143,51 +133,32 @@ func removeRecursive(node Node, key []byte, version, cowVersion uint32) ([]byte,
 	return value, newNode.reBalance(version, cowVersion), nil
 }
 
-// Writes the node's hash to the given `io.Writer`. This function recursively calls
-// children to update hashes.
-func writeHashBytes(node Node, w io.Writer) error {
-	var (
-		n   int
-		buf [binary.MaxVarintLen64]byte
-	)
-
-	n = binary.PutVarint(buf[:], int64(node.Height()))
-	if _, err := w.Write(buf[0:n]); err != nil {
-		return fmt.Errorf("writing height, %w", err)
-	}
-	n = binary.PutVarint(buf[:], node.Size())
-	if _, err := w.Write(buf[0:n]); err != nil {
-		return fmt.Errorf("writing size, %w", err)
-	}
-	n = binary.PutVarint(buf[:], int64(node.Version()))
-	if _, err := w.Write(buf[0:n]); err != nil {
-		return fmt.Errorf("writing version, %w", err)
-	}
-
-	// Key is not written for inner nodes, unlike writeBytes.
-
+// appendHashPreimage appends node's hash preimage, which must match the official IAVL encoding.
+func appendHashPreimage(dst []byte, node Node) []byte {
+	dst = binary.AppendVarint(dst, int64(node.Height()))
+	dst = binary.AppendVarint(dst, node.Size())
+	dst = binary.AppendVarint(dst, int64(node.Version()))
 	if node.IsLeaf() {
-		if err := EncodeBytes(w, node.Key()); err != nil {
-			return fmt.Errorf("writing key, %w", err)
-		}
-
-		// Indirection needed to provide proofs without values.
-		// (e.g. ProofLeafNode.ValueHash)
+		// Hashing the value lets proofs omit it (ProofLeafNode.ValueHash).
 		valueHash := sha256.Sum256(node.Value())
-
-		if err := EncodeBytes(w, valueHash[:]); err != nil {
-			return fmt.Errorf("writing value, %w", err)
-		}
-	} else {
-		if err := EncodeBytes(w, node.Left().Hash()); err != nil {
-			return fmt.Errorf("writing left hash, %w", err)
-		}
-		if err := EncodeBytes(w, node.Right().Hash()); err != nil {
-			return fmt.Errorf("writing right hash, %w", err)
-		}
+		dst = appendLengthPrefixed(dst, node.Key())
+		return appendLengthPrefixed(dst, valueHash[:])
 	}
+	// inner nodes write no key
+	dst = appendLengthPrefixed(dst, node.Left().Hash())
+	return appendLengthPrefixed(dst, node.Right().Hash())
+}
 
-	return nil
+func appendLengthPrefixed(dst, bz []byte) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(bz)))
+	return append(dst, bz...)
+}
+
+// hashNodeInto hashes node's children first if they are not hashed yet; the out-parameter lets MemNode hash straight into its inline array.
+func hashNodeInto(node Node, out *[SizeHash]byte) {
+	// sized for typical preimages; a longer key spills to the heap.
+	var scratch [256]byte
+	*out = sha256.Sum256(appendHashPreimage(scratch[:0], node))
 }
 
 // HashNode computes the hash of the node.
@@ -195,15 +166,9 @@ func HashNode(node Node) []byte {
 	if node == nil {
 		return nil
 	}
-	h := sha256Pool.Get().(hash.Hash)
-	h.Reset()
-	if err := writeHashBytes(node, h); err != nil {
-		sha256Pool.Put(h)
-		panic(err)
-	}
-	result := h.Sum(nil)
-	sha256Pool.Put(h)
-	return result
+	var out [SizeHash]byte
+	hashNodeInto(node, &out)
+	return out[:]
 }
 
 // VerifyHash compare node's cached hash with computed one

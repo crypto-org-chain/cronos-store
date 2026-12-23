@@ -19,46 +19,43 @@ func PrintChangeSetCmd() *cobra.Command {
 				return err
 			}
 
-			startVersion, err := cmd.Flags().GetInt64(flagStartVersion)
-			if err != nil {
-				return err
-			}
-			endVersion, err := cmd.Flags().GetInt64(flagEndVersion)
+			versions, err := parseVersionRange(cmd)
 			if err != nil {
 				return err
 			}
 
+			out := cmd.OutOrStdout()
 			return withChangeSetFile(args[0], func(reader Reader) error {
 				if noParseChangeset {
 					// print the version numbers only
 					_, err := IterateVersions(reader, func(version int64) (bool, error) {
-						if version < startVersion {
+						if version < versions.Start {
 							return true, nil
 						}
-						if endVersion > 0 && version >= endVersion {
+						if versions.End > 0 && version >= versions.End {
 							return false, nil
 						}
 
-						fmt.Printf("version: %d\n", version)
+						fmt.Fprintf(out, "version: %d\n", version)
 						return true, nil
 					})
 					return err
 				}
 
 				_, err := IterateChangeSets(reader, func(version int64, changeSet *iavl.ChangeSet) (bool, error) {
-					if version < startVersion {
+					if version < versions.Start {
 						return true, nil
 					}
-					if endVersion > 0 && version >= endVersion {
+					if versions.End > 0 && version >= versions.End {
 						return false, nil
 					}
-					fmt.Printf("version: %d\n", version)
+					fmt.Fprintf(out, "version: %d\n", version)
 					for _, pair := range changeSet.Pairs {
 						js, err := json.Marshal(pair)
 						if err != nil {
 							return false, err
 						}
-						fmt.Println(string(js))
+						fmt.Fprintln(out, string(js))
 					}
 					return true, nil
 				})
@@ -67,7 +64,6 @@ func PrintChangeSetCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().Bool(flagNoParseChangeset, false, "if parse and output the change set content, otherwise only version numbers are outputted")
-	cmd.Flags().Int64(flagStartVersion, 0, "Start of the version range to print")
-	cmd.Flags().Int64(flagEndVersion, 0, "End(exclusive) of the version range to print, 0 means no end")
+	addVersionRangeFlags(cmd, "Start of the version range to print", "End(exclusive) of the version range to print, 0 means no end")
 	return cmd
 }

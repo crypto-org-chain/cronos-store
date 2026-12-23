@@ -7,6 +7,7 @@ import (
 	"io"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,22 +42,33 @@ func TestLastCommitID(t *testing.T) {
 	require.Equal(t, types.CommitID{}, store.LastCommitID())
 }
 
-func TestLoadLatestVersionRejectsUnexpectedMemiAVLTree(t *testing.T) {
+// setupMemIAVL commits version 1 of a new memiavl db, writing "k"->"v" to dataStore if set.
+func setupMemIAVL(t *testing.T, initialStores []string, dataStore string) string {
+	t.Helper()
+
 	dir := t.TempDir()
 	db, err := memiavl.Load(dir, memiavl.Options{
 		CreateIfMissing:   true,
-		InitialStores:     []string{orphanStoreName, testStoreName},
+		InitialStores:     initialStores,
 		AsyncCommitBuffer: -1,
 	}, TestAppChainID)
 	require.NoError(t, err)
+	if dataStore != "" {
+		require.NoError(t, db.ApplyChangeSet(dataStore, memiavl.ChangeSet{Pairs: []*memiavl.KVPair{{Key: []byte("k"), Value: []byte("v")}}}))
+	}
 	_, err = db.Commit()
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
+	return dir
+}
+
+func TestLoadLatestVersionRejectsUnexpectedMemiAVLTree(t *testing.T) {
+	dir := setupMemIAVL(t, []string{orphanStoreName, testStoreName}, "")
 
 	store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
 	store.MountStoreWithDB(types.NewKVStoreKey(testStoreName), types.StoreTypeIAVL, nil)
 
-	err = store.LoadLatestVersion()
+	err := store.LoadLatestVersion()
 	require.ErrorContains(t, err, "memiavl tree membership mismatch")
 	require.ErrorContains(t, err, "unexpected=[orphan]")
 }
@@ -94,18 +106,36 @@ func TestLoadVersionAllowsHistoricalMemiAVLTreeMembership(t *testing.T) {
 	require.NoError(t, store.Close())
 }
 
-func TestLoadVersionAndUpgradeAllowsHistoricalMemiAVLTreeMembershipWithEmptyUpgrades(t *testing.T) {
-	dir := t.TempDir()
-	setupOldStoreAtVersion2(t, dir, []*memiavl.TreeNameUpgrade{{Name: oldStoreName, Delete: true}})
+func TestLoadVersionAndUpgradeAllowsHistoricalMemiAVLTreeMembershipWithNoOpUpgrades(t *testing.T) {
+	tests := []struct {
+		name     string
+		upgrades *types.StoreUpgrades
+	}{
+		{
+			name:     "empty",
+			upgrades: &types.StoreUpgrades{},
+		},
+		{
+			name:     "only missing deletes",
+			upgrades: &types.StoreUpgrades{Deleted: []string{deletedStoreName}},
+		},
+	}
 
-	store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
-	store.MountStoreWithDB(types.NewKVStoreKey(testStoreName), types.StoreTypeIAVL, nil)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			setupOldStoreAtVersion2(t, dir, []*memiavl.TreeNameUpgrade{{Name: oldStoreName, Delete: true}})
 
-	// A non-nil but empty StoreUpgrades must not force the exact-membership
-	// check used for latest/upgrade loads onto a historical load.
-	require.NoError(t, store.LoadVersionAndUpgrade(1, &types.StoreUpgrades{}))
-	require.NotNil(t, store.db.TreeByName(oldStoreName))
-	require.NoError(t, store.Close())
+			store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
+			store.MountStoreWithDB(types.NewKVStoreKey(testStoreName), types.StoreTypeIAVL, nil)
+
+			// Upgrades that change no tree must not force the exact-membership
+			// check used for latest/upgrade loads onto a historical load.
+			require.NoError(t, store.LoadVersionAndUpgrade(1, tc.upgrades))
+			require.NotNil(t, store.db.TreeByName(oldStoreName))
+			require.NoError(t, store.Close())
+		})
+	}
 }
 
 type storeUpgradeCase struct {
@@ -133,6 +163,24 @@ func storeUpgradeCases() []storeUpgradeCase {
 			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName}},
 		},
 		{
+			name:          "delete missing tree",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{testStoreName},
+			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName}},
+		},
+		{
+			name:          "delete existing and missing trees",
+			initialStores: []string{orphanStoreName, testStoreName},
+			mountedStores: []string{testStoreName},
+			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName, orphanStoreName}},
+		},
+		{
+			name:          "delete duplicate name",
+			initialStores: []string{deletedStoreName, testStoreName},
+			mountedStores: []string{testStoreName},
+			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName, deletedStoreName}},
+		},
+		{
 			name:          "rename",
 			initialStores: []string{oldStoreName, testStoreName},
 			mountedStores: []string{newStoreName, testStoreName},
@@ -143,25 +191,79 @@ func storeUpgradeCases() []storeUpgradeCase {
 			dataStore:   oldStoreName,
 			loadedStore: newStoreName,
 		},
+		{
+			name:          "add then rename the added tree",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{
+				Added:   []string{oldStoreName},
+				Renamed: []types.StoreRename{{OldKey: oldStoreName, NewKey: newStoreName}},
+			},
+		},
+		{
+			name:          "chained renames",
+			initialStores: []string{oldStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: addedStoreName},
+				{OldKey: addedStoreName, NewKey: newStoreName},
+			}},
+			dataStore:   oldStoreName,
+			loadedStore: newStoreName,
+		},
+		{
+			name:          "rename an added tree twice",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{addedStoreName, newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{
+				Added: []string{oldStoreName},
+				Renamed: []types.StoreRename{
+					{OldKey: oldStoreName, NewKey: newStoreName},
+					{OldKey: oldStoreName, NewKey: addedStoreName},
+				},
+			},
+		},
+		{
+			name:          "rename onto existing tree, then rename both",
+			initialStores: []string{oldStoreName, orphanStoreName, testStoreName},
+			mountedStores: []string{addedStoreName, newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: orphanStoreName},
+				{OldKey: orphanStoreName, NewKey: newStoreName},
+				{OldKey: orphanStoreName, NewKey: addedStoreName},
+			}},
+		},
+		{
+			name:          "chained renames from missing tree",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: addedStoreName},
+				{OldKey: addedStoreName, NewKey: newStoreName},
+			}},
+		},
+		{
+			name:          "rename missing tree to itself",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades:      &types.StoreUpgrades{Renamed: []types.StoreRename{{OldKey: newStoreName, NewKey: newStoreName}}},
+		},
+		{
+			name:          "rename missing tree",
+			initialStores: []string{testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{{
+				OldKey: oldStoreName,
+				NewKey: newStoreName,
+			}}},
+		},
 	}
 }
 
 func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T) {
 	for _, tc := range storeUpgradeCases() {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			db, err := memiavl.Load(dir, memiavl.Options{
-				CreateIfMissing:   true,
-				InitialStores:     tc.initialStores,
-				AsyncCommitBuffer: -1,
-			}, TestAppChainID)
-			require.NoError(t, err)
-			if tc.dataStore != "" {
-				require.NoError(t, db.ApplyChangeSet(tc.dataStore, memiavl.ChangeSet{Pairs: []*memiavl.KVPair{{Key: []byte("k"), Value: []byte("v")}}}))
-			}
-			_, err = db.Commit()
-			require.NoError(t, err)
-			require.NoError(t, db.Close())
+			dir := setupMemIAVL(t, tc.initialStores, tc.dataStore)
 
 			store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
 			keys := make(map[string]*types.KVStoreKey, len(tc.mountedStores))
@@ -184,24 +286,37 @@ func TestLoadLatestVersionAndUpgradeValidatesMemiAVLTreeMembership(t *testing.T)
 	}
 }
 
-func TestLoadLatestVersionAndUpgradeRejectsUnexpectedMemiAVLTree(t *testing.T) {
+func TestLoadLatestVersionAndUpgradeRejectsMemiAVLTreeMismatch(t *testing.T) {
+	const unexpectedOrphan = "memiavl tree membership mismatch: missing=[] unexpected=[orphan]"
+	const consumedOld = "rename from memiavl tree old that an earlier upgrade entry already deleted or renamed"
+
 	tests := []struct {
 		name          string
 		initialStores []string
 		mountedStores []string
 		upgrades      *types.StoreUpgrades
+		err           string
 	}{
 		{
 			name:          "add",
 			initialStores: []string{orphanStoreName, testStoreName},
 			mountedStores: []string{addedStoreName, testStoreName},
 			upgrades:      &types.StoreUpgrades{Added: []string{addedStoreName}},
+			err:           unexpectedOrphan,
 		},
 		{
 			name:          "delete",
 			initialStores: []string{deletedStoreName, orphanStoreName, testStoreName},
 			mountedStores: []string{testStoreName},
 			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName}},
+			err:           unexpectedOrphan,
+		},
+		{
+			name:          "delete missing tree, keep leftover",
+			initialStores: []string{orphanStoreName, testStoreName},
+			mountedStores: []string{testStoreName},
+			upgrades:      &types.StoreUpgrades{Deleted: []string{deletedStoreName}},
+			err:           unexpectedOrphan,
 		},
 		{
 			name:          "rename",
@@ -211,30 +326,147 @@ func TestLoadLatestVersionAndUpgradeRejectsUnexpectedMemiAVLTree(t *testing.T) {
 				OldKey: oldStoreName,
 				NewKey: newStoreName,
 			}}},
+			err: unexpectedOrphan,
+		},
+		{
+			name:          "rename the same tree twice",
+			initialStores: []string{oldStoreName, testStoreName},
+			mountedStores: []string{addedStoreName, newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{
+				{OldKey: oldStoreName, NewKey: newStoreName},
+				{OldKey: oldStoreName, NewKey: addedStoreName},
+			}},
+			err: consumedOld,
+		},
+		{
+			name:          "delete then rename the deleted tree",
+			initialStores: []string{oldStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{
+				Deleted: []string{oldStoreName},
+				Renamed: []types.StoreRename{{OldKey: oldStoreName, NewKey: newStoreName}},
+			},
+			err: consumedOld,
+		},
+		{
+			name:          "rename missing tree, keep leftover",
+			initialStores: []string{orphanStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{{
+				OldKey: oldStoreName,
+				NewKey: newStoreName,
+			}}},
+			err: unexpectedOrphan,
+		},
+		{
+			name:          "rename missing tree onto existing tree",
+			initialStores: []string{newStoreName, testStoreName},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{{
+				OldKey: oldStoreName,
+				NewKey: newStoreName,
+			}}},
+			err: "memiavl tree name conflicts: new",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			db, err := memiavl.Load(dir, memiavl.Options{
-				CreateIfMissing:   true,
-				InitialStores:     tc.initialStores,
-				AsyncCommitBuffer: -1,
-			}, TestAppChainID)
-			require.NoError(t, err)
-			_, err = db.Commit()
-			require.NoError(t, err)
-			require.NoError(t, db.Close())
+			dir := setupMemIAVL(t, tc.initialStores, "")
 
 			store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
 			for _, name := range tc.mountedStores {
 				store.MountStoreWithDB(types.NewKVStoreKey(name), types.StoreTypeIAVL, nil)
 			}
 
-			err = store.LoadLatestVersionAndUpgrade(tc.upgrades)
-			require.ErrorContains(t, err, "memiavl tree membership mismatch")
-			require.ErrorContains(t, err, "unexpected=[orphan]")
+			require.ErrorContains(t, store.LoadLatestVersionAndUpgrade(tc.upgrades), tc.err)
+		})
+	}
+}
+
+func TestMemiAVLTreeUpgradeAlignsAppHashAcrossNodes(t *testing.T) {
+	testCases := []struct {
+		name          string
+		nodeStores    [2][]string
+		mountedStores []string
+		upgrades      *types.StoreUpgrades
+		dataStore     string
+	}{
+		{
+			name:          "delete leftover",
+			nodeStores:    [2][]string{{orphanStoreName, testStoreName}, {testStoreName}},
+			mountedStores: []string{testStoreName},
+			upgrades:      &types.StoreUpgrades{Deleted: []string{orphanStoreName}},
+		},
+		{
+			name:          "delete and re-add, data on one node",
+			nodeStores:    [2][]string{{addedStoreName, testStoreName}, {testStoreName}},
+			mountedStores: []string{addedStoreName, testStoreName},
+			upgrades:      &types.StoreUpgrades{Deleted: []string{addedStoreName}, Added: []string{addedStoreName}},
+			dataStore:     addedStoreName,
+		},
+		{
+			name:          "rename empty tree missing on one node",
+			nodeStores:    [2][]string{{oldStoreName, testStoreName}, {testStoreName}},
+			mountedStores: []string{newStoreName, testStoreName},
+			upgrades: &types.StoreUpgrades{Renamed: []types.StoreRename{{
+				OldKey: oldStoreName,
+				NewKey: newStoreName,
+			}}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			openStore := func(dir string) (*Store, map[string]types.StoreKey) {
+				store := NewStore(dir, log.NewNopLogger(), false, false, TestAppChainID)
+				keys := make(map[string]types.StoreKey, len(tc.mountedStores))
+				for _, name := range tc.mountedStores {
+					keys[name] = types.NewKVStoreKey(name)
+					store.MountStoreWithDB(keys[name], types.StoreTypeIAVL, nil)
+				}
+				return store, keys
+			}
+			requireEmptied := func(store *Store, keys map[string]types.StoreKey) {
+				if key, ok := keys[tc.dataStore]; ok {
+					require.Nil(t, store.GetKVStore(key).Get([]byte("k")))
+				}
+			}
+
+			var dirs [2]string
+			var before [2][]byte
+			for i, initialStores := range tc.nodeStores {
+				dataStore := ""
+				if slices.Contains(initialStores, tc.dataStore) {
+					dataStore = tc.dataStore
+				}
+				dirs[i] = setupMemIAVL(t, initialStores, dataStore)
+
+				db, err := memiavl.Load(dirs[i], memiavl.Options{ReadOnly: true}, TestAppChainID)
+				require.NoError(t, err)
+				before[i] = convertCommitInfo(db.LastCommitInfo()).Hash()
+				require.NoError(t, db.Close())
+			}
+			// Every memiavl tree is part of the commit info, so the nodes start with different hashes.
+			require.NotEqual(t, before[0], before[1])
+
+			var after, restarted [2]types.CommitID
+			for i, dir := range dirs {
+				store, keys := openStore(dir)
+				require.NoError(t, store.LoadLatestVersionAndUpgrade(tc.upgrades))
+				requireEmptied(store, keys)
+				after[i] = store.Commit()
+				require.NoError(t, store.Close())
+
+				// The restart replays the upgrade from the WAL, so each node's log must hold only the upgrades it applied.
+				store, keys = openStore(dir)
+				require.NoError(t, store.LoadLatestVersion())
+				requireEmptied(store, keys)
+				restarted[i] = store.LastCommitID()
+				require.NoError(t, store.Close())
+			}
+			require.Equal(t, after[0], after[1])
+			require.Equal(t, after, restarted)
 		})
 	}
 }
@@ -242,6 +474,10 @@ func TestLoadLatestVersionAndUpgradeRejectsUnexpectedMemiAVLTree(t *testing.T) {
 // newTestStore creates a rootmulti Store with one IAVL sub-store ("test") mounted,
 // loaded, and committed numVersions times so that historical queries are possible.
 // The store uses SnapshotInterval=1 so every commit creates a snapshot.
+func (rs *Store) loaderAt(version int64) func() (*memiavl.DB, error) {
+	return func() (*memiavl.DB, error) { return loadAtVersion(rs.dir, rs.opts, rs.chainId, version) }
+}
+
 func newTestStore(t *testing.T, numVersions int) (*Store, []int64) {
 	t.Helper()
 
@@ -316,18 +552,7 @@ func TestHistoricalDBCacheReuse(t *testing.T) {
 		cache.release(e)
 	}
 
-	// Entry should still be in the cache (not evicted) with refs==0.
-	cache.mu.Lock()
-	found := false
-	for _, e := range cache.entries {
-		if e.version == targetVersion {
-			found = true
-			require.Equal(t, 0, e.refs)
-			require.False(t, e.evicted)
-		}
-	}
-	cache.mu.Unlock()
-	require.True(t, found, "entry should still be in cache after all releases")
+	require.Equal(t, map[int64]int{targetVersion: 0}, cachedRefs(cache), "entry should stay cached, unborrowed, after all releases")
 }
 
 // TestHistoricalDBCacheEviction verifies that when more than maxSize distinct
@@ -339,7 +564,7 @@ func TestHistoricalDBCacheEviction(t *testing.T) {
 	defer store.Close()
 
 	// Use a small cache so eviction happens quickly.
-	smallCache := newHistoricalDBCache(maxSize)
+	smallCache := newHistoricalDBCache(maxSize, log.NewNopLogger())
 
 	// Track the entries we borrow.
 	entries := make([]*historicalDBEntry, numVersions)
@@ -388,7 +613,7 @@ func TestHistoricalDBCacheConcurrent(t *testing.T) {
 	store, versions := newTestStore(t, numVersions)
 	defer store.Close()
 
-	cache := newHistoricalDBCache(3) // smaller than numVersions to force evictions
+	cache := newHistoricalDBCache(3, log.NewNopLogger()) // smaller than numVersions to force evictions
 
 	var wg sync.WaitGroup
 	const goroutines = 10
@@ -466,30 +691,122 @@ func TestHistoricalDBCacheServesButDoesNotCacheLoadRacingInvalidate(t *testing.T
 
 	cache := store.historicalDBCache
 	targetVersion := versions[0]
-	loadFn := func() (*memiavl.DB, error) {
-		return loadAtVersion(store.dir, store.opts, store.chainId, targetVersion)
+	loadOK := store.loaderAt(targetVersion)
+
+	const staleBorrowers = 3
+	unblockStale := make(chan struct{})
+	stale, staleCall := borrowJoined(t, cache, targetVersion, staleBorrowers, gatedLoad(unblockStale, loadOK))
+
+	// a reload lands while the stale load is in flight.
+	require.NoError(t, cache.invalidate())
+
+	unblockFresh := make(chan struct{})
+	fresh := borrowAsync(cache, targetVersion, gatedLoad(unblockFresh, loadOK))
+	require.Eventually(t, func() bool { c := loadingCall(cache, targetVersion); return c != nil && c != staleCall }, 10*time.Second, time.Millisecond,
+		"a borrower after invalidate joined the load over the old directory")
+	freshCall := loadingCall(cache, targetVersion)
+
+	close(unblockStale)
+	racing := (<-stale[0]).mustEntry(t)
+	for _, ch := range stale[1:] {
+		require.Same(t, racing, (<-ch).mustEntry(t))
 	}
+	require.Equal(t, staleBorrowers, racing.refs)
+	require.Empty(t, cachedRefs(cache))
+	require.Same(t, freshCall, loadingCall(cache, targetVersion), "the stale load must not drop the fresh one")
 
-	racing, err := cache.borrow(targetVersion, func() (*memiavl.DB, error) {
-		db, err := loadFn()
-		// a reload lands between the load and caching its result.
-		require.NoError(t, cache.invalidate())
-		return db, err
-	})
-	require.NoError(t, err)
-	require.EqualValues(t, targetVersion, racing.db.Version())
-	cache.mu.Lock()
-	require.Empty(t, cache.entries)
-	cache.mu.Unlock()
+	freshWaiter := borrowAsync(cache, targetVersion, gatedLoad(unblockFresh, loadOK))
+	waitForWaiters(t, cache, freshCall, 1)
+	close(unblockFresh)
+	freshEntry := (<-fresh).mustEntry(t)
+	require.Same(t, freshEntry, (<-freshWaiter).mustEntry(t))
+	require.NotSame(t, freshEntry, racing)
+	require.Equal(t, map[int64]int{targetVersion: 2}, cachedRefs(cache), "only the fresh load is cached")
+
+	for range staleBorrowers - 1 {
+		cache.release(racing)
+		require.NotEmpty(t, racing.db.Trees(), "the uncached DB must stay open while borrowed")
+	}
 	cache.release(racing)
-	require.Empty(t, racing.db.Trees(), "the uncached DB must be closed on release")
+	require.Empty(t, racing.db.Trees(), "the uncached DB must be closed on its last release")
+	cache.release(freshEntry)
+	cache.release(freshEntry)
+	require.Empty(t, cache.loadSem)
+}
 
-	entry, err := cache.borrow(targetVersion, loadFn)
-	require.NoError(t, err)
-	defer cache.release(entry)
-	cache.mu.Lock()
-	require.Len(t, cache.entries, 1)
-	cache.mu.Unlock()
+func cachedRefs(c *historicalDBCache) map[int64]int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	refs := make(map[int64]int, len(c.entries))
+	for _, e := range c.entries {
+		refs[e.version] = e.refs
+	}
+	return refs
+}
+
+func loadingCall(c *historicalDBCache, version int64) *historicalDBLoad {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.loading[version]
+}
+
+func waitForWaiters(t *testing.T, c *historicalDBCache, call *historicalDBLoad, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return call.waiters == n
+	}, 10*time.Second, time.Millisecond, "borrowers never joined the load")
+}
+
+func gatedLoad(unblock <-chan struct{}, load func() (*memiavl.DB, error)) func() (*memiavl.DB, error) {
+	return func() (*memiavl.DB, error) {
+		<-unblock
+		return load()
+	}
+}
+
+type borrowResult struct {
+	entry    *historicalDBEntry
+	err      error
+	panicVal any
+}
+
+func (r borrowResult) mustEntry(t *testing.T) *historicalDBEntry {
+	t.Helper()
+	require.Nil(t, r.panicVal)
+	require.NoError(t, r.err)
+	return r.entry
+}
+
+// borrowAsync recovers a panic so a panicking loader fails only its own borrower's result.
+func borrowAsync(c *historicalDBCache, version int64, load func() (*memiavl.DB, error)) <-chan borrowResult {
+	ch := make(chan borrowResult, 1)
+	go func() {
+		var r borrowResult
+		defer func() {
+			r.panicVal = recover()
+			ch <- r
+		}()
+		r.entry, r.err = c.borrow(version, load)
+	}()
+	return ch
+}
+
+// borrowJoined starts n borrowers on a blocking load and returns once one is loading and the rest wait on it.
+func borrowJoined(t *testing.T, c *historicalDBCache, version int64, n int, load func() (*memiavl.DB, error)) ([]<-chan borrowResult, *historicalDBLoad) {
+	t.Helper()
+	pending := make([]<-chan borrowResult, n)
+	for i := range pending {
+		pending[i] = borrowAsync(c, version, load)
+	}
+	var call *historicalDBLoad
+	require.Eventually(t, func() bool {
+		call = loadingCall(c, version)
+		return call != nil
+	}, 10*time.Second, time.Millisecond, "no borrower started the load")
+	waitForWaiters(t, c, call, n-1)
+	return pending, call
 }
 
 func TestCacheMultiStoreWithVersionCloser(t *testing.T) {
@@ -515,6 +832,8 @@ func TestCacheMultiStoreWithVersionCloser(t *testing.T) {
 
 	cms, err := rs.CacheMultiStoreWithVersion(1)
 	require.NoError(t, err)
+	cms2, err := rs.CacheMultiStoreWithVersion(1)
+	require.NoError(t, err)
 
 	closer, ok := cms.(io.Closer)
 	require.True(t, ok, "CacheMultiStoreWithVersion must return an io.Closer")
@@ -522,7 +841,209 @@ func TestCacheMultiStoreWithVersionCloser(t *testing.T) {
 	val := cms.GetKVStore(key).Get([]byte("k"))
 	require.Equal(t, []byte("v"), val)
 
+	require.Equal(t, map[int64]int{1: 2}, cachedRefs(rs.historicalDBCache), "both stores should share one cached DB")
+
+	// A double Close must not release the other store's borrow.
 	require.NoError(t, closer.Close())
+	require.NoError(t, closer.Close())
+	require.Equal(t, map[int64]int{1: 1}, cachedRefs(rs.historicalDBCache))
+	require.Nil(t, cms2.GetKVStore(key).Get([]byte("k2")))
+	require.Equal(t, []byte("v"), cms2.GetKVStore(key).Get([]byte("k")))
+
+	require.NoError(t, cms2.(io.Closer).Close())
+	require.Equal(t, map[int64]int{1: 0}, cachedRefs(rs.historicalDBCache))
+}
+
+// Concurrent misses for one version must share a single load and see its
+// outcome, and a failed load must not stick: the next borrow loads again.
+func TestHistoricalDBCacheSingleflight(t *testing.T) {
+	store, versions := newTestStore(t, 2)
+	t.Cleanup(func() { store.Close() })
+	version := versions[0]
+	loadOK := store.loaderAt(version)
+	errLoad := stderrors.New("load failed")
+	const borrowers = 8
+
+	testCases := []struct {
+		name       string
+		load       func() (*memiavl.DB, error)
+		wantErr    error
+		wantPanics int // the panic reaches only the borrower that ran the load
+	}{
+		{"load succeeds", loadOK, nil, 0},
+		{"load fails", func() (*memiavl.DB, error) { return nil, errLoad }, errLoad, 0},
+		{"load panics", func() (*memiavl.DB, error) { panic("boom") }, errHistoricalDBLoadAborted, 1},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newHistoricalDBCache(2, log.NewNopLogger())
+			t.Cleanup(func() { require.NoError(t, cache.close()) })
+
+			var loads atomic.Int32
+			unblock := make(chan struct{})
+			load := gatedLoad(unblock, func() (*memiavl.DB, error) {
+				loads.Add(1)
+				return tc.load()
+			})
+			pending, _ := borrowJoined(t, cache, version, borrowers, load)
+			close(unblock)
+
+			var panics int
+			var shared *historicalDBEntry
+			for _, ch := range pending {
+				r := <-ch
+				if r.panicVal != nil {
+					panics++
+					continue
+				}
+				require.ErrorIs(t, r.err, tc.wantErr)
+				if shared == nil {
+					shared = r.entry
+				}
+				require.Same(t, shared, r.entry, "every borrower must get the one load's result")
+				cache.release(r.entry)
+			}
+			require.Equal(t, tc.wantPanics, panics)
+			require.Equal(t, int32(1), loads.Load())
+			require.Empty(t, cache.loadSem)
+
+			entry, err := cache.borrow(version, loadOK)
+			require.NoError(t, err)
+			cache.release(entry)
+			require.Equal(t, map[int64]int{version: 0}, cachedRefs(cache))
+		})
+	}
+}
+
+func TestHistoricalDBCacheClosesOutsideLock(t *testing.T) {
+	testCases := []struct {
+		name       string
+		run        func(c *historicalDBCache, borrow func(int64) *historicalDBEntry, versions []int64) error
+		wantCloses int
+	}{
+		{"insert evicts an unborrowed DB", func(c *historicalDBCache, borrow func(int64) *historicalDBEntry, versions []int64) error {
+			for _, v := range versions {
+				c.release(borrow(v))
+			}
+			return nil
+		}, 1},
+		{"last release of an evicted DB", func(c *historicalDBCache, borrow func(int64) *historicalDBEntry, versions []int64) error {
+			held := borrow(versions[0])
+			c.release(borrow(versions[1]))
+			c.release(borrow(versions[2]))
+			c.release(held)
+			return nil
+		}, 1},
+		{"close", func(c *historicalDBCache, borrow func(int64) *historicalDBEntry, versions []int64) error {
+			c.release(borrow(versions[0]))
+			c.release(borrow(versions[1]))
+			return c.close()
+		}, 2},
+		{"invalidate", func(c *historicalDBCache, borrow func(int64) *historicalDBEntry, versions []int64) error {
+			c.release(borrow(versions[0]))
+			c.release(borrow(versions[1]))
+			return c.invalidate()
+		}, 2},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, versions := newTestStore(t, 3)
+			t.Cleanup(func() { store.Close() })
+			cache := newHistoricalDBCache(2, log.NewNopLogger())
+			closes := 0
+			cache.closeDB = func(db *memiavl.DB) error {
+				require.True(t, cache.mu.TryLock(), "a DB was closed while c.mu was held")
+				cache.mu.Unlock()
+				closes++
+				return db.Close()
+			}
+			borrow := func(v int64) *historicalDBEntry {
+				e, err := cache.borrow(v, store.loaderAt(v))
+				require.NoError(t, err)
+				return e
+			}
+
+			require.NoError(t, tc.run(cache, borrow, versions))
+			require.Equal(t, tc.wantCloses, closes)
+			require.NoError(t, cache.close())
+		})
+	}
+}
+
+func TestHistoricalDBCacheWaitersSkipLoaderCloses(t *testing.T) {
+	store, versions := newTestStore(t, 2)
+	t.Cleanup(func() { store.Close() })
+	cache := newHistoricalDBCache(1, log.NewNopLogger())
+	e, err := cache.borrow(versions[0], store.loaderAt(versions[0]))
+	require.NoError(t, err)
+	cache.release(e)
+
+	// Only the first close blocks: the loader's close of the DB its insert evicts.
+	var once sync.Once
+	closing, unblockClose := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(unblockClose) })
+	t.Cleanup(unblock) // runs before store.Close, so a failed test doesn't leave the loader blocked
+	cache.closeDB = func(db *memiavl.DB) error {
+		once.Do(func() {
+			close(closing)
+			<-unblockClose
+		})
+		return db.Close()
+	}
+	unblockLoad := make(chan struct{})
+	pending, _ := borrowJoined(t, cache, versions[1], 2, gatedLoad(unblockLoad, store.loaderAt(versions[1])))
+	results := make(chan borrowResult, len(pending))
+	for _, ch := range pending {
+		go func() { results <- <-ch }()
+	}
+	close(unblockLoad)
+
+	select {
+	case <-closing:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the loader never closed the evicted DB")
+	}
+	next := func(msg string) borrowResult {
+		select {
+		case r := <-results:
+			return r
+		case <-time.After(10 * time.Second):
+			t.Fatal(msg)
+			return borrowResult{}
+		}
+	}
+	cache.release(next("a joined waiter waited on the loader's close of an evicted DB").mustEntry(t))
+	unblock()
+	cache.release(next("the loader never returned").mustEntry(t))
+	require.NoError(t, cache.close())
+}
+
+func TestHistoricalDBCacheCloseMidLoad(t *testing.T) {
+	store, versions := newTestStore(t, 2)
+	t.Cleanup(func() { store.Close() })
+	version := versions[0]
+	cache := newHistoricalDBCache(2, log.NewNopLogger())
+
+	var loaded *memiavl.DB
+	unblock := make(chan struct{})
+	load := gatedLoad(unblock, func() (*memiavl.DB, error) {
+		db, err := loadAtVersion(store.dir, store.opts, store.chainId, version)
+		loaded = db
+		return db, err
+	})
+	const borrowers = 3
+	pending, _ := borrowJoined(t, cache, version, borrowers, load)
+
+	require.NoError(t, cache.close())
+	close(unblock)
+
+	for _, ch := range pending {
+		r := <-ch
+		require.Nil(t, r.panicVal)
+		require.ErrorIs(t, r.err, errHistoricalDBCacheClosed)
+	}
+	require.Empty(t, loaded.Trees(), "a DB no borrower got must be closed")
+	require.Empty(t, cache.loadSem)
 }
 
 // TestCacheMultiStoreWithVersionFutureHeight verifies that requesting a
@@ -573,6 +1094,50 @@ func TestQueryEmptyStoreName(t *testing.T) {
 		require.Error(t, err, "path %q", path)
 		require.Nil(t, res, "path %q", path)
 		require.ErrorIs(t, err, sdkerrors.ErrUnknownRequest, "path %q", path)
+	}
+}
+
+func TestQueryProve(t *testing.T) {
+	testCases := []struct {
+		name string
+		// fill writes "k" at version 2; version 1 is always empty.
+		fill   bool
+		height int64
+		key    string
+		expErr error
+	}{
+		{name: "absent key, empty store", key: "a", expErr: sdkerrors.ErrInvalidRequest},
+		// version 1 is not the latest, so this goes through historicalDBCache.
+		{name: "absent key, empty historical version", fill: true, height: 1, key: "a", expErr: sdkerrors.ErrInvalidRequest},
+		{name: "absent key", fill: true, key: "a"},
+		{name: "existing key", fill: true, key: "k"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewStore(t.TempDir(), log.NewNopLogger(), false, false, TestAppChainID)
+			store.SetMemIAVLOptions(memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 2})
+			storeKey := types.NewKVStoreKey(testStoreName)
+			store.MountStoreWithDB(storeKey, types.StoreTypeIAVL, nil)
+			require.NoError(t, store.LoadLatestVersion())
+			t.Cleanup(func() { store.Close() })
+
+			store.Commit()
+			if tc.fill {
+				store.GetKVStore(storeKey).Set([]byte("k"), []byte("v"))
+				store.Commit()
+			}
+			require.NoError(t, store.db.WaitAsyncCommit())
+
+			res, err := store.Query(&types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte(tc.key), Height: tc.height, Prove: true})
+			if tc.expErr != nil {
+				require.ErrorIs(t, err, tc.expErr)
+				require.Nil(t, res)
+				return
+			}
+			require.NoError(t, err)
+			require.NotEmpty(t, res.ProofOps.GetOps())
+		})
 	}
 }
 
@@ -1371,37 +1936,50 @@ func TestLatestHeightQueryRaceAgainstCommit(t *testing.T) {
 	wg.Wait()
 }
 
-func TestHistoricalQueryAfterRollbackDoesNotServeStaleCache(t *testing.T) {
-	rs, key := newLoadedStore(t, memiavl.Options{})
-
-	rs.GetKVStore(key).Set([]byte("k"), []byte("v1"))
-	rs.Commit()
-	rs.GetKVStore(key).Set([]byte("k"), []byte("v2"))
-	rs.Commit()
-	// Commit past the queried height so the query below goes through the historical
-	// DB cache rather than the latest-height query snapshot.
-	rs.GetKVStore(key).Set([]byte("k"), []byte("v3"))
-	rs.Commit()
-
-	// Query mutates req.Path, so each call needs its own request.
-	newQuery := func() *types.RequestQuery {
-		return &types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k"), Height: 2, Prove: true}
+func TestHistoricalReadAfterRollbackDoesNotServeStaleCache(t *testing.T) {
+	testCases := []struct {
+		name string
+		read func(t *testing.T, rs *Store, key types.StoreKey, height int64) []byte
+	}{
+		{"query", func(t *testing.T, rs *Store, _ types.StoreKey, height int64) []byte {
+			t.Helper()
+			res, err := rs.Query(&types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k"), Height: height, Prove: true})
+			require.NoError(t, err)
+			return res.Value
+		}},
+		{"cache multistore", func(t *testing.T, rs *Store, key types.StoreKey, height int64) []byte {
+			t.Helper()
+			cms, err := rs.CacheMultiStoreWithVersion(height)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, cms.(io.Closer).Close()) }()
+			return cms.GetKVStore(key).Get([]byte("k"))
+		}},
 	}
-	res, err := rs.Query(newQuery())
-	require.NoError(t, err)
-	require.Equal(t, []byte("v2"), res.Value)
 
-	require.NoError(t, rs.RollbackToVersion(1))
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rs, key := newLoadedStore(t, memiavl.Options{})
+			commit := func(value string) {
+				rs.GetKVStore(key).Set([]byte("k"), []byte(value))
+				rs.Commit()
+			}
+			// height 3 keeps height 2 on the historical DB cache, not the latest-height snapshot.
+			commit("v1")
+			commit("v2")
+			commit("v3")
+			require.Equal(t, []byte("v2"), tc.read(t, rs, key, 2))
+			require.Contains(t, cachedRefs(rs.historicalDBCache), int64(2))
 
-	// the cached version-2 db maps files the rollback discarded.
-	_, err = rs.Query(newQuery())
-	require.Error(t, err)
+			require.NoError(t, rs.RollbackToVersion(1))
+			require.Equal(t, int64(1), rs.LatestVersion())
+			require.Equal(t, []byte("v1"), tc.read(t, rs, key, 1))
+			commit("w2")
+			commit("w3")
 
-	// the rollback publishes its target as the latest height.
-	require.Equal(t, int64(1), rs.LatestVersion())
-	res, err = rs.Query(&types.RequestQuery{Path: "/" + testStoreName + "/key", Data: []byte("k")})
-	require.NoError(t, err)
-	require.Equal(t, []byte("v1"), res.Value)
+			// the cached version-2 DB maps the files the rollback discarded.
+			require.Equal(t, []byte("w2"), tc.read(t, rs, key, 2))
+		})
+	}
 }
 
 func TestRollbackToVersionKeepsMountedStores(t *testing.T) {

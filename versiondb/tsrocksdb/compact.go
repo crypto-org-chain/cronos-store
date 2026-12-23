@@ -13,14 +13,12 @@ func CompactVersionDB(dir string, rateBytesPerSec int64) (before, after uint64, 
 	if rateBytesPerSec < 0 {
 		return 0, 0, fmt.Errorf("negative rate limit: %d", rateBytesPerSec)
 	}
-	db, cfHandle, err := openVersionDB(dir, compactionDBOpts(rateBytesPerSec))
+	store, err := openStore(dir, compactionDBOpts(rateBytesPerSec), grocksdb.OpenDbColumnFamilies)
 	if err != nil {
 		return 0, 0, fmt.Errorf("open versiondb: %w", err)
 	}
-	defer func() {
-		cfHandle.Destroy()
-		db.Close()
-	}()
+	defer store.Close()
+	db, cfHandle := store.db, store.cfHandle
 
 	before, err = liveSSTFilesSize(db, cfHandle)
 	if err != nil {

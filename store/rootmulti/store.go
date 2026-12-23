@@ -41,21 +41,48 @@ type historicalDBEntry struct {
 // historicalDBCache is a small bounded LRU cache of read-only *memiavl.DB
 // instances keyed by version.
 type historicalDBCache struct {
-	mu      sync.Mutex
+	mu      sync.Mutex // never held across a DB close, which can take milliseconds
 	maxSize int
 	entries []*historicalDBEntry // index 0 is most-recently used
+	loading map[int64]*historicalDBLoad
 	closed  bool
 	loadSem chan struct{} // bounds concurrent slow-path loads to maxSize
-	// bumped when the directory is replaced, so an in-flight load can't cache a
-	// DB mapped over the old files.
-	generation uint64
+	logger  log.Logger
+	closeDB func(*memiavl.DB) error // replaced in tests to check closes happen outside c.mu
 }
 
-func newHistoricalDBCache(maxSize int) *historicalDBCache {
+// historicalDBLoad is an in-flight load that concurrent misses for the same
+// version wait on instead of each loading their own copy.
+type historicalDBLoad struct {
+	done    chan struct{}
+	waiters int // borrowers joining the loader; each gets a ref on success
+	entry   *historicalDBEntry
+	err     error
+}
+
+var (
+	errHistoricalDBCacheClosed = stderrors.New("historicalDBCache: cache is closed")
+	errHistoricalDBLoadAborted = stderrors.New("historicalDBCache: load did not complete")
+)
+
+func newHistoricalDBCache(maxSize int, logger log.Logger) *historicalDBCache {
 	if maxSize <= 0 {
 		maxSize = defaultHistoricalDBCacheSize
 	}
-	return &historicalDBCache{maxSize: maxSize, loadSem: make(chan struct{}, maxSize)}
+	return &historicalDBCache{
+		maxSize: maxSize,
+		loading: make(map[int64]*historicalDBLoad),
+		loadSem: make(chan struct{}, maxSize),
+		logger:  logger,
+		closeDB: (*memiavl.DB).Close,
+	}
+}
+
+// closeLogged logs instead of returning: a housekeeping close is not the outcome of the call that triggers it.
+func (c *historicalDBCache) closeLogged(db *memiavl.DB) {
+	if err := c.closeDB(db); err != nil {
+		c.logger.Error("failed to close historical DB", "err", err)
+	}
 }
 
 // lookup returns the cached entry for version and moves it to the front
@@ -74,71 +101,88 @@ func (c *historicalDBCache) lookup(version int64) *historicalDBEntry {
 }
 
 // borrow returns the cached entry for version, loading it via load() if it is
-// not already cached. The caller MUST call release() when done.
+// not already cached. Concurrent misses for one version share a single load.
+// The caller MUST call release() when done. load must return a non-nil DB when err is nil.
 func (c *historicalDBCache) borrow(version int64, load func() (*memiavl.DB, error)) (*historicalDBEntry, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return nil, fmt.Errorf("historicalDBCache: cache is closed")
+		return nil, errHistoricalDBCacheClosed
 	}
 	if e := c.lookup(version); e != nil {
 		c.mu.Unlock()
 		return e, nil
 	}
-	generation := c.generation
+	if call, ok := c.loading[version]; ok {
+		call.waiters++
+		c.mu.Unlock()
+		<-call.done
+		return call.entry, call.err
+	}
+	call := &historicalDBLoad{done: make(chan struct{})}
+	c.loading[version] = call
 	c.mu.Unlock()
 
-	// Cap concurrent loads at maxSize so a burst of distinct-version queries
-	// can't fan out unbounded fd/mmap usage; excess callers queue here.
-	c.loadSem <- struct{}{}
-	defer func() { <-c.loadSem }()
+	c.fill(version, call, load)
+	return call.entry, call.err
+}
 
-	// load outside the lock so slow I/O doesn't block other borrowers.
-	db, err := load()
-	if err != nil {
-		return nil, err
-	}
-
-	// close db unless a caller gets it (the cache closed, or another goroutine loaded it first).
-	dbHandedOff := false
+// fill loads outside c.mu so slow I/O doesn't block other borrowers, and
+// publishes the result to every waiter even if load panics.
+func (c *historicalDBCache) fill(version int64, call *historicalDBLoad, load func() (*memiavl.DB, error)) {
+	var db, unborrowed *memiavl.DB
+	call.err = errHistoricalDBLoadAborted // kept if load panics
 	defer func() {
-		if !dbHandedOff {
-			_ = db.Close()
+		c.mu.Lock()
+		// Removing the load and inserting the entry under one lock means later
+		// borrowers either joined call (counted in waiters) or will find the entry.
+		current := c.loading[version] == call // false only when invalidate dropped this load; the slot may now hold a fresh one
+		if current {
+			delete(c.loading, version)
+		}
+		refs := 1 + call.waiters
+		switch {
+		case call.err != nil: // borrowers get the error; nothing to publish
+		case c.closed:
+			call.err = errHistoricalDBCacheClosed
+		case !current:
+			// invalidated mid-load: this DB may map unlinked files, so only its waiters get it.
+			call.entry = &historicalDBEntry{version: version, db: db, refs: refs, evicted: true}
+		default:
+			call.entry, unborrowed = c.insert(version, db, refs)
+		}
+		c.mu.Unlock()
+		close(call.done) // waiters don't wait on the closes below
+		if call.entry == nil && db != nil {
+			c.closeLogged(db)
+		}
+		if unborrowed != nil {
+			c.closeLogged(unborrowed)
 		}
 	}()
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	// Cap concurrent loads at maxSize so a burst of distinct-version queries
+	// can't fan out unbounded fd/mmap usage; excess loaders queue here.
+	c.loadSem <- struct{}{}
+	defer func() { <-c.loadSem }()
 
-	if c.closed {
-		return nil, fmt.Errorf("historicalDBCache: cache is closed")
-	}
+	db, call.err = load()
+}
 
-	// directory replaced mid-load: this DB may map unlinked files, so it serves only this caller.
-	if c.generation != generation {
-		dbHandedOff = true
-		return &historicalDBEntry{version: version, db: db, refs: 1, evicted: true}, nil
-	}
-
-	// another goroutine may have loaded the same version while we were doing I/O.
-	if e := c.lookup(version); e != nil {
-		return e, nil
-	}
-
+// insert evicts the LRU entry when full and returns its DB if unborrowed, to close after unlocking c.mu. Caller must hold c.mu.
+func (c *historicalDBCache) insert(version int64, db *memiavl.DB, refs int) (entry *historicalDBEntry, unborrowed *memiavl.DB) {
 	if len(c.entries) >= c.maxSize {
 		oldest := c.entries[len(c.entries)-1]
 		c.entries = c.entries[:len(c.entries)-1]
 		oldest.evicted = true
 		if oldest.refs == 0 {
-			_ = oldest.db.Close()
+			unborrowed = oldest.db
 		}
-		// if refs > 0, release() closes it once the last borrower is done.
 	}
 
-	entry := &historicalDBEntry{version: version, db: db, refs: 1}
+	entry = &historicalDBEntry{version: version, db: db, refs: refs}
 	c.entries = append([]*historicalDBEntry{entry}, c.entries...) // prepend as MRU
-	dbHandedOff = true
-	return entry, nil
+	return entry, unborrowed
 }
 
 // release decrements the ref count and closes the DB if it was evicted and
@@ -147,47 +191,61 @@ func (c *historicalDBCache) release(e *historicalDBEntry) {
 	if e == nil {
 		return
 	}
+	if c.unref(e) {
+		c.closeLogged(e.db)
+	}
+}
+
+// unref drops a borrow and reports whether the entry's DB is now evicted and unborrowed, so the caller closes it.
+func (c *historicalDBCache) unref(e *historicalDBEntry) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e.refs <= 0 {
 		panic(fmt.Sprintf("historicalDBCache: release called on entry with refs=%d", e.refs))
 	}
 	e.refs--
-	if e.refs == 0 && e.evicted {
-		_ = e.db.Close()
-	}
+	return e.refs == 0 && e.evicted
 }
 
 // close drains the cache; entries still borrowed are closed by release() once
 // their last borrower is done.
 func (c *historicalDBCache) close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.closed = true
-	return c.evictAllLocked()
+	unborrowed := c.evictAllLocked()
+	c.mu.Unlock()
+	return c.closeAll(unborrowed)
 }
 
 // invalidate drains the cache and makes in-flight loads serve their result uncached,
 // for when the directory the DBs are mapped over is being replaced.
 func (c *historicalDBCache) invalidate() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.generation++
-	return c.evictAllLocked()
+	clear(c.loading) // later borrowers start a fresh load instead of joining one over the old files
+	unborrowed := c.evictAllLocked()
+	c.mu.Unlock()
+	return c.closeAll(unborrowed)
 }
 
-// evictAllLocked closes unborrowed entries; borrowed ones close on release.
-func (c *historicalDBCache) evictAllLocked() error {
-	var errs []error
+// evictAllLocked empties the cache and returns the unborrowed DBs, to close after unlocking c.mu.
+func (c *historicalDBCache) evictAllLocked() []*memiavl.DB {
+	var unborrowed []*memiavl.DB
 	for _, e := range c.entries {
 		e.evicted = true
 		if e.refs == 0 {
-			if err := e.db.Close(); err != nil {
-				errs = append(errs, err)
-			}
+			unborrowed = append(unborrowed, e.db)
 		}
 	}
 	c.entries = nil
+	return unborrowed
+}
+
+// closeAll closes every DB even if one fails, so an error doesn't leak the rest.
+func (c *historicalDBCache) closeAll(dbs []*memiavl.DB) error {
+	var errs []error
+	for _, db := range dbs {
+		errs = append(errs, c.closeDB(db))
+	}
 	return stderrors.Join(errs...)
 }
 
@@ -276,7 +334,7 @@ func NewStore(dir string, logger log.Logger, sdk46Compact, supportExportNonSnaps
 		listeners:    make(map[types.StoreKey]*types.MemoryListener),
 		chainId:      chainId,
 
-		historicalDBCache: newHistoricalDBCache(defaultHistoricalDBCacheSize),
+		historicalDBCache: newHistoricalDBCache(defaultHistoricalDBCacheSize, logger),
 	}
 }
 
@@ -535,15 +593,21 @@ func (rs *Store) CacheMultiStoreWithVersion(version int64) (types.CacheMultiStor
 		// the caller's Close releases the snapshot, so it outlives later reloads.
 		return rs.cacheMultiStoreFromDB(snap.db, mounted, snap.release), nil
 	}
-	// historicalDBCache isn't used here: the returned store's lifetime is owned
-	// by the caller (closed via cachemulti.NewStore's closer arg, see PR #54),
-	// not scoped to this call, so the cache's borrow/release model doesn't fit.
-	db, err := loadAtVersion(rs.dir, rs.opts, rs.chainId, version)
+	entry, err := rs.borrowHistoricalDB(version)
 	if err != nil {
 		return nil, err
 	}
+	release := func() error {
+		rs.historicalDBCache.release(entry)
+		return nil
+	}
+	return rs.cacheMultiStoreFromDB(entry.db, mounted, release), nil
+}
 
-	return rs.cacheMultiStoreFromDB(db, mounted, db.Close), nil
+func (rs *Store) borrowHistoricalDB(version int64) (*historicalDBEntry, error) {
+	return rs.historicalDBCache.borrow(version, func() (*memiavl.DB, error) {
+		return loadAtVersion(rs.dir, rs.opts, rs.chainId, version)
+	})
 }
 
 // acquireForVersion returns the published snapshot, with a reference to release, when
@@ -724,14 +788,8 @@ func (rs *Store) LoadVersionAndUpgrade(version int64, upgrades *types.StoreUpgra
 
 	var treeUpgrades []*memiavl.TreeNameUpgrade
 	if upgrades != nil {
-		for _, name := range upgrades.Deleted {
-			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name, Delete: true})
-		}
-		for _, name := range upgrades.Added {
-			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name})
-		}
-		for _, rename := range upgrades.Renamed {
-			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey, RenameFrom: rename.OldKey})
+		if treeUpgrades, err = rs.memiavlTreeUpgrades(db, upgrades); err != nil {
+			return err
 		}
 	}
 
@@ -763,6 +821,48 @@ func (rs *Store) LoadVersionAndUpgrade(version int64, upgrades *types.StoreUpgra
 	rs.publishQuerySnapshot()
 
 	return nil
+}
+
+// memiavlTreeUpgrades skips deletes of trees the node doesn't have and turns renames into adds when the old tree is absent both at load and at that point in the batch, as the SDK does.
+func (rs *Store) memiavlTreeUpgrades(db *memiavl.DB, upgrades *types.StoreUpgrades) ([]*memiavl.TreeNameUpgrade, error) {
+	trees := db.Trees()
+	// Count trees per name as the batch goes: memiavl applies entries in order and allows duplicate names until the end.
+	treeCounts := make(map[string]int, len(trees))
+	for _, tree := range trees {
+		treeCounts[tree.Name]++
+	}
+
+	var treeUpgrades []*memiavl.TreeNameUpgrade
+	for _, name := range upgrades.Deleted {
+		// This also collapses repeated deletes, which ApplyUpgrades rejects.
+		if treeCounts[name] == 0 {
+			rs.logger.Info("skip deleting memiavl tree the node doesn't have", "name", name)
+			continue
+		}
+		treeCounts[name]--
+		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name, Delete: true})
+	}
+	for _, name := range upgrades.Added {
+		treeCounts[name]++
+		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: name})
+	}
+	for _, rename := range upgrades.Renamed {
+		if treeCounts[rename.OldKey] == 0 {
+			if db.TreeByName(rename.OldKey) != nil {
+				// The SDK would copy the old tree's committed data, which an empty tree would silently diverge from.
+				return nil, fmt.Errorf("rename from memiavl tree %s that an earlier upgrade entry already deleted or renamed", rename.OldKey)
+			}
+			// Warn because nodes that hold the old tree move its data, so their app hash can differ.
+			rs.logger.Warn("add empty memiavl tree for a rename from a tree the node doesn't have", "old", rename.OldKey, "new", rename.NewKey)
+			treeCounts[rename.NewKey]++
+			treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey})
+			continue
+		}
+		treeCounts[rename.OldKey]--
+		treeCounts[rename.NewKey]++
+		treeUpgrades = append(treeUpgrades, &memiavl.TreeNameUpgrade{Name: rename.NewKey, RenameFrom: rename.OldKey})
+	}
+	return treeUpgrades, nil
 }
 
 func validateMemiAVLTreeMembership(db *memiavl.DB, expectedNames []string) error {
@@ -975,9 +1075,7 @@ func (rs *Store) Query(req *types.RequestQuery) (*types.ResponseQuery, error) {
 		defer rs.releaseQuerySnapshot(snap)
 		db = snap.db
 	} else {
-		borrowedEntry, err := rs.historicalDBCache.borrow(version, func() (*memiavl.DB, error) {
-			return loadAtVersion(rs.dir, rs.opts, rs.chainId, version)
-		})
+		borrowedEntry, err := rs.borrowHistoricalDB(version)
 		if err != nil {
 			return nil, err
 		}

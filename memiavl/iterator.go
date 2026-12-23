@@ -17,6 +17,10 @@ type Iterator struct {
 	valid bool
 
 	stack []Node
+
+	// leaf range of the last popped persisted subtree; drained before the stack resumes
+	leafSnapshot      *Snapshot
+	leafLow, leafHigh uint32
 }
 
 func NewIterator(start, end []byte, ascending bool, root Node, zeroCopy bool) *Iterator {
@@ -77,10 +81,24 @@ func (iter *Iterator) Value() []byte {
 func (iter *Iterator) Next() {
 	iter.keyCopy, iter.valueCopy = nil, nil
 
-	for len(iter.stack) > 0 {
+	for {
+		if iter.leafLow < iter.leafHigh {
+			iter.nextLeaf()
+			return
+		}
+		if len(iter.stack) == 0 {
+			break
+		}
+
 		// pop node
 		node := iter.stack[len(iter.stack)-1]
 		iter.stack = iter.stack[:len(iter.stack)-1]
+
+		if persisted, ok := node.(PersistedNode); ok {
+			iter.leafSnapshot = persisted.snapshot
+			iter.leafLow, iter.leafHigh = persisted.leavesIn(iter.start, iter.end)
+			continue
+		}
 
 		key := node.Key()
 		startCmp := bytes.Compare(iter.start, key)
@@ -117,9 +135,24 @@ func (iter *Iterator) Next() {
 	iter.valid = false
 }
 
+// nextLeaf emits the next leaf of the active persisted range, which must be non-empty.
+func (iter *Iterator) nextLeaf() {
+	var index uint32
+	if iter.ascending {
+		index = iter.leafLow
+		iter.leafLow++
+	} else {
+		iter.leafHigh--
+		index = iter.leafHigh
+	}
+	iter.key, iter.value = iter.leafSnapshot.LeafKeyValue(index)
+}
+
 // Close implements dbm.Iterator
 func (iter *Iterator) Close() error {
 	iter.valid = false
 	iter.stack = nil
+	iter.leafSnapshot = nil
+	iter.leafLow, iter.leafHigh = 0, 0
 	return nil
 }

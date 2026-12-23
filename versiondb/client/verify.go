@@ -77,10 +77,12 @@ func VerifyChangeSetCmd(defaultStores []string) *cobra.Command {
 
 			mtree := memiavl.NewEmptyMultiTree(0, 0, chainId)
 			if len(loadSnapshot) > 0 {
-				if mtree, err = memiavl.LoadMultiTree(loadSnapshot, true, 0, chainId); err != nil {
+				mtree, err = memiavl.LoadMultiTree(loadSnapshot, true, 0, chainId)
+				if err != nil {
 					return err
 				}
 			}
+			// deferred before the pool so it runs after StopAndWait, once no task reads the trees
 			defer mtree.Close()
 			// no change set can bring a tree back down to the target.
 			if targetVersion > 0 && mtree.Version() > targetVersion {
@@ -300,22 +302,15 @@ func normalizeStores(stores []string) ([]string, error) {
 	seen := make(map[string]struct{}, len(stores))
 	normalized := make([]string, 0, len(stores))
 	for _, store := range stores {
-		// a double space in --stores splits into an empty name.
-		if store == "" {
-			continue
-		}
 		name := filepath.Clean(store)
 		if name == "." || name == ".." || strings.ContainsRune(name, filepath.Separator) {
-			return nil, fmt.Errorf("invalid store name %q: must be a single directory name", store)
+			return nil, fmt.Errorf("%w: %q must be a single directory name", errInvalidStoreName, store)
 		}
 		if _, ok := seen[name]; ok {
 			continue
 		}
 		seen[name] = struct{}{}
 		normalized = append(normalized, name)
-	}
-	if len(normalized) == 0 {
-		return nil, errors.New("no store to verify")
 	}
 	return normalized, nil
 }

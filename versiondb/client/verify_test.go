@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/alitto/pond"
-	"github.com/cosmos/iavl"
 	"github.com/crypto-org-chain/cronos-store/memiavl"
 	"github.com/stretchr/testify/require"
 
@@ -36,24 +35,6 @@ func TestBuildCommitInfoUsesVersionParam(t *testing.T) {
 
 	require.Equal(t, int64(10), ci.Version, "must use the passed version, not storeInfos[0]'s")
 	require.Equal(t, "a", ci.StoreInfos[0].Name, "storeInfos should be sorted by name")
-}
-
-func writeStoreChangeSet(t *testing.T, changeSetDir, store string, versions []int64) {
-	t.Helper()
-
-	storeDir := filepath.Join(changeSetDir, store)
-	require.NoError(t, os.MkdirAll(storeDir, os.ModePerm))
-
-	fp, err := os.Create(filepath.Join(storeDir, fmt.Sprintf("block-%d", versions[0])))
-	require.NoError(t, err)
-	defer fp.Close()
-
-	for _, v := range versions {
-		cs := &iavl.ChangeSet{Pairs: []*iavl.KVPair{
-			{Key: []byte("key"), Value: []byte("value")},
-		}}
-		require.NoError(t, WriteChangeSet(fp, v, cs))
-	}
 }
 
 func TestVerifyOneStore(t *testing.T) {
@@ -334,7 +315,7 @@ func TestNormalizeStores(t *testing.T) {
 		name      string
 		stores    []string
 		expStores []string
-		expErr    string
+		expErr    error
 	}{
 		{
 			name:      "drops repeats",
@@ -347,41 +328,26 @@ func TestNormalizeStores(t *testing.T) {
 			expStores: []string{fooStore, barStore},
 		},
 		{
-			// what a double space in --stores splits into
-			name:      "skips empty names",
-			stores:    []string{fooStore, "", barStore, ""},
-			expStores: []string{fooStore, barStore},
-		},
-		{
-			name:   "rejects a blank list",
-			stores: []string{"", ""},
-			expErr: "no store to verify",
-		},
-		{
 			name:   "rejects the current directory",
 			stores: []string{"./"},
-			expErr: `invalid store name "./"`,
+			expErr: errInvalidStoreName,
 		},
 		{
 			name:   "rejects the parent directory",
 			stores: []string{".."},
-			expErr: `invalid store name ".."`,
+			expErr: errInvalidStoreName,
 		},
 		{
 			name:   "rejects nested paths",
 			stores: []string{"../foo"},
-			expErr: `invalid store name "../foo"`,
+			expErr: errInvalidStoreName,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			stores, err := normalizeStores(tc.stores)
-			if tc.expErr != "" {
-				require.ErrorContains(t, err, tc.expErr)
-				return
-			}
-			require.NoError(t, err)
+			require.ErrorIs(t, err, tc.expErr)
 			require.Equal(t, tc.expStores, stores)
 		})
 	}
