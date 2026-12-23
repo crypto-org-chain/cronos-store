@@ -81,8 +81,9 @@ func TestHistoricalDBCacheEviction(t *testing.T) {
 		db, err := smallCache.borrow(v, pinLoad(store.loaderAt(v)))
 		require.NoError(t, err)
 		dbs[i] = db
-		// Release immediately so refs drop to 0.
-		require.NoError(t, db.release())
+		if i > 0 { // the oldest stays borrowed through its eviction
+			require.NoError(t, db.release())
+		}
 	}
 
 	// After loading numVersions entries into a cache of maxSize, only the most
@@ -90,8 +91,10 @@ func TestHistoricalDBCacheEviction(t *testing.T) {
 	newestFirst := slices.Clone(versions[numVersions-maxSize:])
 	slices.Reverse(newestFirst)
 	require.Equal(t, newestFirst, cachedVersions(smallCache), "only the newest maxSize versions stay cached")
+	require.NotEmpty(t, dbs[0].db.Trees(), "an evicted DB must stay open while borrowed")
+	require.NoError(t, dbs[0].release())
 	for _, evicted := range dbs[:numVersions-maxSize] {
-		require.Empty(t, evicted.db.Trees(), "an evicted unborrowed DB must be closed")
+		require.Empty(t, evicted.db.Trees(), "an evicted DB must be closed after its last release")
 	}
 
 	// Close the small cache (not the store's).
@@ -227,10 +230,22 @@ func waitForWaiters(t *testing.T, c *historicalDBCache, call *historicalDBLoad, 
 	}, 10*time.Second, time.Millisecond, "borrowers never joined the load")
 }
 
-func gatedLoad(unblock <-chan struct{}, load func() (*memiavl.DB, error)) func() (*memiavl.DB, error) {
-	return func() (*memiavl.DB, error) {
+func gatedLoad(unblock <-chan struct{}, load func() (*memiavl.DB, error)) func() (*pinnedDB, error) {
+	return func() (*pinnedDB, error) {
 		<-unblock
-		return load()
+		return pinLoad(load)()
+	}
+}
+
+// onClose runs hook before the loaded DB closes.
+func onClose(load func() (*pinnedDB, error), hook func()) func() (*pinnedDB, error) {
+	return func() (*pinnedDB, error) {
+		p, err := load()
+		if err == nil {
+			closeDB := p.closeDB
+			p.closeDB = func() error { hook(); return closeDB() }
+		}
+		return p, err
 	}
 }
 
@@ -247,12 +262,8 @@ func (r borrowResult) mustDB(t *testing.T) *pinnedDB {
 	return r.db
 }
 
-func borrowAsync(c *historicalDBCache, version int64, load func() (*memiavl.DB, error)) <-chan borrowResult {
-	return borrowPinnedAsync(c, version, pinLoad(load))
-}
-
-// borrowPinnedAsync recovers a panic so a panicking loader fails only its own borrower's result.
-func borrowPinnedAsync(c *historicalDBCache, version int64, load func() (*pinnedDB, error)) <-chan borrowResult {
+// borrowAsync recovers a panic so a panicking loader fails only its own borrower's result.
+func borrowAsync(c *historicalDBCache, version int64, load func() (*pinnedDB, error)) <-chan borrowResult {
 	ch := make(chan borrowResult, 1)
 	go func() {
 		var r borrowResult
@@ -266,7 +277,7 @@ func borrowPinnedAsync(c *historicalDBCache, version int64, load func() (*pinned
 }
 
 // borrowJoined starts n borrowers on a blocking load and returns once one is loading and the rest wait on it.
-func borrowJoined(t *testing.T, c *historicalDBCache, version int64, n int, load func() (*memiavl.DB, error)) ([]<-chan borrowResult, *historicalDBLoad) {
+func borrowJoined(t *testing.T, c *historicalDBCache, version int64, n int, load func() (*pinnedDB, error)) ([]<-chan borrowResult, *historicalDBLoad) {
 	t.Helper()
 	pending := make([]<-chan borrowResult, n)
 	for i := range pending {
@@ -368,7 +379,7 @@ func TestHistoricalDBCacheRefcountPanicReleasesLock(t *testing.T) {
 				return &pinnedDB{}, nil
 			}
 
-			owner := borrowPinnedAsync(cache, version, load)
+			owner := borrowAsync(cache, version, load)
 			var waiters []<-chan borrowResult
 			if !tc.cached {
 				var call *historicalDBLoad
@@ -377,7 +388,7 @@ func TestHistoricalDBCacheRefcountPanicReleasesLock(t *testing.T) {
 					return call != nil
 				}, 10*time.Second, time.Millisecond, "the load never started")
 				for range tc.waiters {
-					waiters = append(waiters, borrowPinnedAsync(cache, version, load))
+					waiters = append(waiters, borrowAsync(cache, version, load))
 				}
 				waitForWaiters(t, cache, call, tc.waiters)
 			}
@@ -401,26 +412,17 @@ func TestHistoricalDBCacheRefcountPanicReleasesLock(t *testing.T) {
 
 func TestHistoricalDBCacheReleasesOutsideLock(t *testing.T) {
 	testCases := []struct {
-		name        string
-		run         func(c *historicalDBCache, borrow func(int64) *pinnedDB, versions []int64) error
-		wantRelease int
+		name       string
+		run        func(c *historicalDBCache, borrow func(int64) *pinnedDB, versions []int64) error
+		wantClosed int
 	}{
-		{"insert evicts an unborrowed DB", func(c *historicalDBCache, borrow func(int64) *pinnedDB, versions []int64) error {
+		{"insert", func(c *historicalDBCache, borrow func(int64) *pinnedDB, versions []int64) error {
 			for _, v := range versions {
 				if err := borrow(v).release(); err != nil {
 					return err
 				}
 			}
 			return nil
-		}, 1},
-		{"insert evicts a borrowed DB", func(c *historicalDBCache, borrow func(int64) *pinnedDB, versions []int64) error {
-			held := borrow(versions[0])
-			for _, v := range versions[1:] {
-				if err := borrow(v).release(); err != nil {
-					return err
-				}
-			}
-			return held.release()
 		}, 1},
 		{"close", func(c *historicalDBCache, borrow func(int64) *pinnedDB, versions []int64) error {
 			for _, v := range versions[:2] {
@@ -453,21 +455,20 @@ func TestHistoricalDBCacheReleasesOutsideLock(t *testing.T) {
 			store, versions := newTestStore(t, 3)
 			t.Cleanup(func() { store.Close() })
 			cache := newHistoricalDBCache(2, log.NewNopLogger())
-			released := 0
-			cache.releaseDB = func(db *pinnedDB) error {
-				require.True(t, cache.mu.TryLock(), "an evicted DB was released while c.mu was held")
+			closed := 0
+			checkUnlocked := func() {
+				require.True(t, cache.mu.TryLock(), "an evicted DB was closed while c.mu was held")
 				cache.mu.Unlock()
-				released++
-				return db.release()
+				closed++
 			}
 			borrow := func(v int64) *pinnedDB {
-				db, err := cache.borrow(v, pinLoad(store.loaderAt(v)))
+				db, err := cache.borrow(v, onClose(pinLoad(store.loaderAt(v)), checkUnlocked))
 				require.NoError(t, err)
 				return db
 			}
 
 			require.NoError(t, tc.run(cache, borrow, versions))
-			require.Equal(t, tc.wantRelease, released)
+			require.Equal(t, tc.wantClosed, closed)
 			require.NoError(t, cache.close())
 		})
 	}
@@ -488,26 +489,24 @@ func TestHistoricalDBCacheWaitersSkipLoaderReleases(t *testing.T) {
 			store, versions := newTestStore(t, 2)
 			t.Cleanup(func() { store.Close() })
 			cache := newHistoricalDBCache(1, log.NewNopLogger())
-			if tc.cacheOld {
-				db, err := cache.borrow(versions[0], pinLoad(store.loaderAt(versions[0])))
-				require.NoError(t, err)
-				require.NoError(t, db.release())
-			}
-
-			// Only the first release blocks: the loader's release after it woke the waiters.
+			// Only the first close blocks: the loader's release after it woke the waiters.
 			var once sync.Once
 			releasing, unblockRelease := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(unblockRelease) })
 			t.Cleanup(unblock) // runs before store.Close, so a failed test doesn't leave the loader blocked
-			cache.releaseDB = func(db *pinnedDB) error {
+			blockClose := func() {
 				once.Do(func() {
 					close(releasing)
 					<-unblockRelease
 				})
-				return db.release()
+			}
+			if tc.cacheOld {
+				db, err := cache.borrow(versions[0], onClose(pinLoad(store.loaderAt(versions[0])), blockClose))
+				require.NoError(t, err)
+				require.NoError(t, db.release())
 			}
 			unblockLoad := make(chan struct{})
-			pending, _ := borrowJoined(t, cache, versions[1], 2, gatedLoad(unblockLoad, store.loaderAt(versions[1])))
+			pending, _ := borrowJoined(t, cache, versions[1], 2, onClose(gatedLoad(unblockLoad, store.loaderAt(versions[1])), blockClose))
 			results := make(chan borrowResult, len(pending))
 			for _, ch := range pending {
 				go func() { results <- <-ch }()
@@ -627,21 +626,23 @@ func TestHistoricalDBCacheSurfacesReleaseErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			cache := newHistoricalDBCache(2, log.NewLogger(&logs))
-			errRelease := stderrors.New("release failed")
-			released := 0
-			cache.releaseDB = func(*pinnedDB) error { released++; return errRelease }
-			cache.insert(1, newPinnedDB(nil, nil))
-			cache.insert(2, newPinnedDB(nil, nil))
+			errClose := stderrors.New("close failed")
+			closed := 0
+			for version := range int64(2) {
+				db := newPinnedDB(nil, nil)
+				db.closeDB = func() error { closed++; return errClose }
+				cache.insert(version+1, db)
+			}
 
 			err := tc.drain(cache)
 
 			if tc.logged {
 				require.NoError(t, err)
-				require.Contains(t, logs.String(), errRelease.Error())
+				require.Contains(t, logs.String(), errClose.Error())
 			} else {
-				require.ErrorIs(t, err, errRelease)
+				require.ErrorIs(t, err, errClose)
 			}
-			require.Equal(t, 2, released, "one failed release must not skip the rest")
+			require.Equal(t, 2, closed, "one failed close must not skip the rest")
 			require.Empty(t, cachedVersions(cache))
 		})
 	}

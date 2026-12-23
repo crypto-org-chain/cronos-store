@@ -5,10 +5,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"math"
-	"os"
-	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -1262,22 +1259,15 @@ func TestPinnedDBRefMisusePanics(t *testing.T) {
 }
 
 func TestPinnedDBLastReleaseReturnsCloseError(t *testing.T) {
-	dir := t.TempDir()
-	db, err := memiavl.Load(dir, memiavl.Options{CreateIfMissing: true, InitialStores: []string{testStoreName}}, TestAppChainID)
-	require.NoError(t, err)
-	// a commit past the WAL's 20 MB segment size opens a new segment file, which fails once the directory is gone.
-	require.NoError(t, os.RemoveAll(filepath.Join(dir, "wal")))
-	big := &memiavl.KVPair{Key: []byte("k"), Value: make([]byte, 21<<20)}
-	require.NoError(t, db.ApplyChangeSet(testStoreName, memiavl.ChangeSet{Pairs: []*memiavl.KVPair{big}}))
-	version, err := db.Commit()
-	require.NoError(t, err)
-	p := newPinnedDB(db, &types.CommitInfo{Version: version})
+	errClose := stderrors.New("close failed")
+	p := newPinnedDB(nil, &types.CommitInfo{Version: 1})
+	p.closeDB = func() error { return errClose }
 	p.retain(1)
 
 	require.NoError(t, p.release(), "an earlier release must not close the DB")
-	err = p.release()
+	err := p.release()
 
-	require.ErrorIs(t, err, fs.ErrNotExist)
+	require.ErrorIs(t, err, errClose)
 	require.ErrorContains(t, err, "version 1: ")
 }
 

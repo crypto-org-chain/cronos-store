@@ -31,10 +31,11 @@ type pinnedDB struct {
 	db         *memiavl.DB
 	commitInfo *types.CommitInfo
 	refs       atomic.Int64
+	closeDB    func() error // replaced in tests
 }
 
 func newPinnedDB(db *memiavl.DB, commitInfo *types.CommitInfo) *pinnedDB {
-	p := &pinnedDB{db: db, commitInfo: commitInfo}
+	p := &pinnedDB{db: db, commitInfo: commitInfo, closeDB: db.Close}
 	p.refs.Store(1)
 	return p
 }
@@ -61,7 +62,7 @@ func (p *pinnedDB) release() error {
 	case n < 0:
 		panic(fmt.Sprintf("pinnedDB: release with refs=%d", n))
 	case n == 0:
-		if err := p.db.Close(); err != nil {
+		if err := p.closeDB(); err != nil {
 			return fmt.Errorf("version %d: %w", p.commitInfo.GetVersion(), err)
 		}
 	}
