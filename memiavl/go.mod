@@ -13,7 +13,7 @@ require (
 	github.com/ledgerwatch/erigon-lib v0.0.0-20230210071639-db0e7ed11263
 	github.com/spf13/cobra v1.9.1
 	github.com/stretchr/testify v1.12.1
-	github.com/tidwall/btree v1.7.0
+	github.com/tidwall/btree v1.8.2
 	github.com/tidwall/gjson v1.10.2
 	github.com/tidwall/wal v1.1.7
 	github.com/zbiljic/go-filelock v0.0.0-20170914061330-1dbf7103ab7d
