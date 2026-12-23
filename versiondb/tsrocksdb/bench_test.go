@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/cosmos/iavl"
 	"github.com/crypto-org-chain/cronos-store/versiondb"
 	"github.com/stretchr/testify/require"
 
@@ -207,4 +208,33 @@ func BenchmarkWriteBlock10k(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkWritesInRange(b *testing.B) {
+	store := newBenchStore(b)
+	for _, tc := range []struct {
+		name    string
+		collect func() map[int64][]*iavl.KVPair
+	}{
+		{"per-version-scan", func() map[int64][]*iavl.KVPair {
+			return writesByScan(b, store, benchStoreKey, 1, benchVersions+1)
+		}},
+		{"history", func() map[int64][]*iavl.KVPair {
+			var entries []historyEntry
+			require.NoError(b, store.IterateHistory(benchStoreKey, 1, benchVersions+1, func(version int64, pair *iavl.KVPair) error {
+				entries = append(entries, historyEntry{version, pair})
+				return nil
+			}))
+			return writesByVersion(entries)
+		}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if len(tc.collect()) != benchVersions {
+					b.Fatal("missing versions")
+				}
+			}
+		})
+	}
 }

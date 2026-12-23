@@ -31,24 +31,12 @@ type rocksDBIterator struct {
 
 var _ versiondb.Iterator = (*rocksDBIterator)(nil)
 
-// iteratorAtVersion bounds its own ReadOptions to the store's [start, end), so rocksdb skips other stores and deleted tails.
 func (s Store) iteratorAtVersion(storeKey string, start, end []byte, version *int64, isReverse bool) (versiondb.Iterator, error) {
 	if (start != nil && len(start) == 0) || (end != nil && len(end) == 0) {
 		return nil, errKeyEmpty
 	}
 
-	lower := prependStoreKey(storeKey, start)
-	prefixLen := storeKeyPrefixLen(storeKey)
-	var upper []byte
-	if end == nil {
-		upper = cpIncr(lower[:prefixLen])
-	} else {
-		upper = prependStoreKey(storeKey, end)
-	}
-
-	readOpts := newTSReadOptions(version)
-	readOpts.SetIterateLowerBound(lower)
-	readOpts.SetIterateUpperBound(upper)
+	readOpts := newStoreReadOptions(storeKey, start, end, version)
 	source := s.db.NewIteratorCF(readOpts, s.cfHandle)
 	if isReverse {
 		source.SeekToLast()
@@ -57,7 +45,7 @@ func (s Store) iteratorAtVersion(storeKey string, start, end []byte, version *in
 	}
 	it := &rocksDBIterator{
 		source:          source,
-		prefixLen:       prefixLen,
+		prefixLen:       storeKeyPrefixLen(storeKey),
 		start:           start,
 		end:             end,
 		isReverse:       isReverse,
