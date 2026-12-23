@@ -74,7 +74,7 @@ func (c *historicalDBCache) lookup(version int64) *pinnedDB {
 // borrow returns version's DB with a reference the caller must release, loading it
 // if it is not cached. Concurrent misses for one version share a single load.
 // load returns a DB holding one reference, which goes to the first borrower; the cache adds its own when it lists the DB.
-// load must return a non-nil DB when err is nil.
+// load must return a non-nil DB when err is nil, and a nil one otherwise.
 func (c *historicalDBCache) borrow(version int64, load func() (*pinnedDB, error)) (*pinnedDB, error) {
 	db, call, own, err := c.claim(version)
 	switch {
