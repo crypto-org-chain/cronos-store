@@ -609,6 +609,21 @@ func commitUntilPruned(t *testing.T, rs *Store, above int64) {
 	}, 10*time.Second, time.Millisecond, "old snapshots must be pruned")
 }
 
+// holdLoadSlots takes every load slot until the returned func or the test's cleanup runs.
+func holdLoadSlots(t *testing.T, cache *historicalDBCache) func() {
+	t.Helper()
+	for range cap(cache.loadSem) {
+		cache.loadSem <- struct{}{}
+	}
+	release := sync.OnceFunc(func() {
+		for range cap(cache.loadSem) {
+			<-cache.loadSem
+		}
+	})
+	t.Cleanup(release)
+	return release
+}
+
 // With every load slot held, a request that tried to load would block instead of returning.
 func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 	calls := []struct {
@@ -654,15 +669,7 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 				rs := h.store(t)
 				height := h.height(rs.EarliestVersion(), rs.LatestVersion())
 
-				cache := rs.historicalDBCache
-				for range cap(cache.loadSem) {
-					cache.loadSem <- struct{}{}
-				}
-				t.Cleanup(func() {
-					for len(cache.loadSem) > 0 {
-						<-cache.loadSem
-					}
-				})
+				holdLoadSlots(t, rs.historicalDBCache)
 
 				errCh := make(chan error, 1)
 				go func() { errCh <- c.call(rs, height) }()
@@ -675,6 +682,29 @@ func TestUnservableHeightSkipsHistoricalLoad(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestHeightPrunedWhileQueuedForLoadIsInvalid(t *testing.T) {
+	rs, _ := newLoadedStore(t, memiavl.Options{SnapshotInterval: 1, SnapshotKeepRecent: 1})
+	for range 3 {
+		rs.Commit()
+	}
+	height := rs.EarliestVersion()
+	require.Less(t, height, rs.LatestVersion())
+	release := holdLoadSlots(t, rs.historicalDBCache)
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- queryKey(rs, height) }()
+	require.Eventually(t, func() bool {
+		rs.historicalDBCache.mu.Lock()
+		defer rs.historicalDBCache.mu.Unlock()
+		return rs.historicalDBCache.loading[height] != nil
+	}, 10*time.Second, time.Millisecond, "the query must pass the range check before the prune")
+	commitUntilPruned(t, rs, height)
+	require.NoError(t, rs.db.WaitAsyncCommit())
+	release()
+
+	require.ErrorIs(t, <-errCh, sdkerrors.ErrInvalidHeight)
 }
 
 func TestCommitEvictsPrunedCachedDB(t *testing.T) {
